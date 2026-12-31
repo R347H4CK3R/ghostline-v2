@@ -40,7 +40,11 @@ def profiles(stems):
         with wave.open(str(reference), "rb") as stream:
             if stream.getnframes() < 24000:
                 raise ValueError(f"{stem.name}: need at least one second of clean speech")
-            validate_pcm(stream.readframes(stream.getnframes()))
+            pcm = stream.readframes(stream.getnframes())
+            validate_pcm(pcm)
+            preview = Path("export") / (stem.name + ".pcm")
+            preview.parent.mkdir(exist_ok=True)
+            preview.write_bytes(pcm)
         dest = Path(stem.path.stem + ".safetensors")
         export_model_state(model.get_state_for_audio_prompt(reference), str(dest))
         result.append(replace(stem, profile=dest))

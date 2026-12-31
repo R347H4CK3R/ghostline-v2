@@ -46,6 +46,20 @@ class Worker(private val base: String, private val token: String) {
         }
     }
 
+    fun preview(id: String, speaker: String): ByteArray =
+        execute(request("/$id/voices/$speaker/preview")).use { response ->
+            val body = response.body!!
+            check(body.contentLength() in 2L..480000L) { "Invalid voice sample" }
+            body.bytes()
+        }
+
+    fun review(id: String, speaker: String, name: String, verified: Boolean) {
+        val json = JSONObject().put("name", name).put("verified", verified)
+        val body = json.toString().toRequestBody("application/json".toMediaType())
+        val client = http.newBuilder().readTimeout(120, TimeUnit.SECONDS).build()
+        execute(request("/$id/voices/$speaker/review").post(body), client).close()
+    }
+
     fun delete(id: String) = execute(request("/$id").delete()).close()
 
     @Volatile private var lastLine = 0L
@@ -107,9 +121,14 @@ class Worker(private val base: String, private val token: String) {
         }
     }
 
-    fun download(context: Context, id: String, hash: String, progress: (Int) -> Unit): String {
-        val name = "RSV-$id-${System.currentTimeMillis()}.rsv"
-        execute(request("/$id/rsv")).use { response ->
+    fun download(context: Context, id: String, hash: String, voice: Voice?, progress: (Int) -> Unit): String {
+        val label = voice?.name?.replace(Regex("[^\\p{L}\\p{N} _-]"), "_") ?: "RSV-$id"
+        val name = "$label-${System.currentTimeMillis()}.rsv"
+        val builder = if (voice == null) request("/$id/rsv") else {
+            require(voice.savedId.matches(Regex("[a-f0-9]{32}")))
+            request("").url("$base/voices/${voice.savedId}/rsv")
+        }
+        execute(builder).use { response ->
             val body = response.body!!
             val length = body.contentLength()
             fun write(out: OutputStream) {

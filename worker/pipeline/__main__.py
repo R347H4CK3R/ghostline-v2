@@ -35,7 +35,7 @@ def main(url):
     stage(84, "Cloning voices")
     stems = profiles(stems)
     stage(90, "Compiling RSV")
-    path = compile_rsv(stems, Path("export/output.rsv"), {
+    path = compile_rsv(stems, Path("export/candidates.rsv"), {
         "job_id": Path.cwd().name, "source_url": url, "source_metadata": metadata})
     stage(95, "Verifying RSV")
     if not verify_rsv(path):

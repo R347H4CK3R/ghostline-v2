@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 WORKDIR /worker
 COPY requirements.txt .
 RUN --mount=type=secret,id=ca_bundle,target=/etc/ssl/certs/ca-certificates.crt pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0 && \
-    pip install --no-cache-dir -r requirements.txt && useradd -m worker && mkdir jobs && chown worker jobs
+    pip install --no-cache-dir -r requirements.txt && useradd -m worker && mkdir jobs voices && chown worker jobs voices
 COPY --chown=worker pipeline/ pipeline/
 COPY --chown=worker main.py .
 USER worker

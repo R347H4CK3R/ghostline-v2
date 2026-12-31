@@ -20,12 +20,13 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from fastapi.responses import Response
 
-from pipeline.rsv_compiler import speakers
+from pipeline.rsv_compiler import speakers, save_selection, saved_info
 from pipeline.voice import speak
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
 ROOT = BASE / "jobs"
+LIBRARY = BASE / "voices"
 TTL = max(1, int(os.getenv("JOB_TTL_SECONDS", "86400")))
 TOKEN = os.getenv("API_TOKEN", "")
 
@@ -55,6 +56,10 @@ class Job:
         self.folder = ROOT / self.id
         self.folder.mkdir(parents=True)
         self.output = self.folder / "export/output.rsv"
+        self.candidates = self.folder / "export/candidates.rsv"
+        self.decisions = {}
+        self.review_lock = asyncio.Lock()
+        self.review_done = asyncio.Event()
         self.events = []
         self.changed = asyncio.Event()
         self.status = "running"
@@ -78,7 +83,7 @@ class Job:
             while offset < len(self.events):
                 yield self.events[offset]
                 offset += 1
-            if self.status != "running":
+            if self.status not in {"running", "review"}:
                 break
             self.changed.clear()
             try:
@@ -128,16 +133,29 @@ class Job:
                                 os.killpg(proc.pid, signal.SIGKILL)
                         await proc.communicate()
                 await asyncio.to_thread(self.clean)
-                digest = await asyncio.to_thread(self.checksum)
-                self.speakers = speakers(self.output)
-                if not self.speakers:
-                    raise ValueError("Export has no voice profiles")
-                size = self.output.stat().st_size
-                self.progress = 100
-                self.status = "completed"
-                self.emit("progress", stage="Ready", percent=100)
-                self.emit("done", status=self.status, rsv_filename=self.output.name,
-                          size_bytes=size, sha256=digest, speakers=self.speakers)
+            self.speakers = speakers(self.candidates)
+            if not self.speakers:
+                raise ValueError("No voice profiles")
+            self.status = "review"
+            self.finished = time.time()
+            self.emit("review", speakers=self.speakers)
+            await self.review_done.wait()
+            self.finished = None
+            self.status = "running"
+            self.emit("progress", stage="Packaging verified voices", percent=98)
+            selected = {k: v["name"] for k, v in self.decisions.items() if v["verified"]}
+            if not selected:
+                self.candidates.unlink()
+                raise ValueError("All voices skipped. No profiles saved.")
+            await asyncio.to_thread(save_selection, self.candidates, self.output, selected)
+            self.candidates.unlink()
+            digest = await asyncio.to_thread(checksum, self.output)
+            self.speakers = list(selected)
+            self.progress = 100
+            self.status = "completed"
+            self.emit("progress", stage="Ready", percent=100)
+            self.emit("done", status=self.status, rsv_filename=self.output.name,
+                      size_bytes=self.output.stat().st_size, sha256=digest, speakers=self.speakers)
         except Exception as exc:
             self.fail(str(exc))
         finally:
@@ -148,9 +166,9 @@ class Job:
             if path.name != "export":
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
 
-    def checksum(self):
-        with self.output.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+def checksum(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 jobs = {}
@@ -158,11 +176,16 @@ slot = asyncio.Semaphore(1)
 
 
 async def remove(job):
+    async with job.review_lock:
+        await remove_locked(job)
+
+
+async def remove_locked(job):
     jobs.pop(job.id, None)
     job.task.cancel()
     with suppress(asyncio.CancelledError):
         await job.task
-    if job.status == "running":
+    if job.status in {"running", "review"}:
         job.fail("Job deleted")
     if job.folder.exists():
         await asyncio.to_thread(shutil.rmtree, job.folder)
@@ -196,7 +219,7 @@ async def lifespan(app):
         with suppress(asyncio.CancelledError):
             await timer
         for job in list(jobs.values()):
-            if job.status == "running":
+            if job.status in {"running", "review"}:
                 await remove(job)
 
 
@@ -260,9 +283,12 @@ async def delete(job=Depends(lookup)):
     return {"status": "deleted"}
 
 
-class Speech(BaseModel):
-    speaker: str = Field(min_length=1, max_length=128)
+class Utterance(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+
+
+class Speech(Utterance):
+    speaker: str = Field(min_length=1, max_length=128)
 
 
 @app.post("/jobs/{id}/speak")
@@ -271,15 +297,86 @@ async def synthesize(data: Speech, job=Depends(lookup)):
         raise HTTPException(409, "Profiles unavailable")
     if data.speaker not in job.speakers:
         raise HTTPException(404, "Unknown speaker")
+    return await render(job.output, data.speaker, data, job)
+
+
+async def render(path, speaker, data, job=None):
     if not data.text.strip() or any(len(word) > 180 for word in data.text.split()):
         raise HTTPException(422, "Supply words of at most 180 characters")
     async with slot:
-        if job.id not in jobs:
+        if job and job.id not in jobs:
             raise HTTPException(404, "Job expired")
         try:
-            audio = await asyncio.to_thread(speak, job.output, data.speaker, data.text)
+            audio = await asyncio.to_thread(speak, path, speaker, data.text)
         except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(500, "Speech generation failed. Check model access and profile.") from exc
     return Response(audio, media_type="audio/wav", headers={
         "Cache-Control": "no-store",
         "Content-Disposition": 'attachment; filename="synthetic-speech.wav"'})
+
+
+class Decision(BaseModel):
+    verified: bool = Field(strict=True)
+    name: str = Field(default="", max_length=64)
+
+
+@app.get("/jobs/{id}/voices/{speaker}/preview")
+async def preview(speaker: str, job=Depends(lookup)):
+    async with job.review_lock:
+        if job.status != "review" or speaker not in job.speakers or speaker in job.decisions:
+            raise HTTPException(404, "Preview unavailable")
+        # The exact mono PCM16 reference supplied to the model, at most ten seconds.
+        data = (job.folder / "export" / (speaker + ".pcm")).read_bytes()
+        return Response(data, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/jobs/{id}/voices/{speaker}/review")
+async def review(speaker: str, decision: Decision, job=Depends(lookup)):
+    name = decision.name.strip() if decision.verified else ""
+    if decision.verified and (not name or not name.isprintable()):
+        raise HTTPException(422, "Enter a visible name")
+    async with job.review_lock:
+        if speaker in job.decisions:
+            previous = job.decisions[speaker]
+            if previous["name"] == name and previous["verified"] == decision.verified:
+                return previous
+            raise HTTPException(409, "Already reviewed")
+        if job.status != "review" or speaker not in job.speakers:
+            raise HTTPException(404, "Voice unavailable")
+        result = dict(speaker=speaker, verified=decision.verified, name=name)
+        if decision.verified:
+            voice_id = uuid.uuid4().hex
+            await asyncio.to_thread(save_selection, job.candidates, LIBRARY / (voice_id + ".rsv"),
+                                    {speaker: name})
+            result["voice_id"] = voice_id
+            result["sha256"] = await asyncio.to_thread(checksum, LIBRARY / (voice_id + ".rsv"))
+        job.decisions[speaker] = result
+        (job.folder / "export" / (speaker + ".pcm")).unlink(missing_ok=True)
+        job.finished = time.time()
+        job.emit("reviewed", **result)
+        if len(job.decisions) == len(job.speakers):
+            job.review_done.set()
+        return result
+
+
+@app.get("/voices", dependencies=[Depends(authorize)])
+def library():
+    return [saved_info(path) for path in sorted(LIBRARY.glob("*.rsv"))]
+
+
+def saved_voice(voice_id: str, auth=Depends(authorize)):
+    path = LIBRARY / (voice_id + ".rsv")
+    if not re.fullmatch("[0-9a-f]{32}", voice_id) or not path.is_file():
+        raise HTTPException(404, "Unknown saved voice")
+    return path
+
+
+@app.get("/voices/{voice_id}/rsv")
+async def saved_download(path=Depends(saved_voice)):
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+
+@app.post("/voices/{voice_id}/speak")
+async def saved_speech(data: Utterance, path=Depends(saved_voice)):
+    return await render(path, saved_info(path)["speaker"], data)

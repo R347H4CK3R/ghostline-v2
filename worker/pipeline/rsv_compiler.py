@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import re
+import shutil
+import tempfile
 import wave
 import zipfile
 from dataclasses import dataclass
@@ -107,9 +109,41 @@ def verify_rsv(path: Path) -> bool:
                             stream.seek(0)
                             if info != profile_info(entry["name"], stream):
                                 return False
+                    if "display_name" in entry and not entry.pop("display_name").strip():
+                        return False
                     with archive.open(member) as stream:
                         if entry != dict(name=entry["name"], file=member, **describe(stream)):
                             return False
                 return bool(entries) and len(expected) == len(archive.namelist())
     except Exception:
         return False
+
+
+def save_selection(source: Path, destination: Path, names: dict[str, str]):
+    """Publish only the selected members after checking their original hashes."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        candidate = Path(temp) / "selected.rsv"
+        with zipfile.ZipFile(source) as src, candidate.open("wb") as raw:
+            manifest = json.loads(src.read("manifest.json"))
+            entries = [e for e in manifest["characters"] if e["name"] in names]
+            if not entries or len(entries) != len(names):
+                raise ValueError("Unknown voice selection")
+            manifest["characters"] = entries
+            raw.write(MAGIC)
+            with zipfile.ZipFile(raw, "w") as dest:
+                for entry in entries:
+                    entry["display_name"] = names[entry["name"]]
+                    for member in [entry["file"], entry["profile"]["file"]]:
+                        with src.open(member) as data, dest.open(member, "w", force_zip64=True) as out:
+                            shutil.copyfileobj(data, out, 1024 * 1024)
+                dest.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False).encode())
+        if not verify_rsv(candidate):
+            raise ValueError("Selected export failed verification")
+        candidate.replace(destination)
+
+
+def saved_info(path):
+    with zipfile.ZipFile(path) as archive:
+        entry = json.loads(archive.read("manifest.json"))["characters"][0]
+        return dict(voice_id=path.stem, speaker=entry["name"], name=entry["display_name"])
