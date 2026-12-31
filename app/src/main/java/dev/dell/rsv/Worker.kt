@@ -8,6 +8,8 @@ import android.os.SystemClock
 import android.os.Environment
 import android.provider.MediaStore
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -30,6 +32,10 @@ class Worker(private val base: String, private val token: String) {
     private fun execute(builder: Request.Builder, client: OkHttpClient = http): Response {
         val call = client.newCall(builder.build())
         current = call
+        return checked(call)
+    }
+
+    private fun checked(call: Call): Response {
         val response = call.execute()
         if (!response.isSuccessful) {
             response.close()
@@ -64,45 +70,51 @@ class Worker(private val base: String, private val token: String) {
 
     @Volatile private var lastLine = 0L
 
-    private val wake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    // Never close the POST, review or file transfer when the activity stops.
+    @Volatile private var eventCall: Call? = null
 
-    fun wakeStream() {
-        if (lastLine != 0L && SystemClock.elapsedRealtime() - lastLine > 15000) {
-            wake.trySend(Unit)
-            current?.cancel()
-        }
+    fun pauseEvents() {
+        eventCall?.cancel()
     }
 
-    suspend fun observe(id: String, log: (String) -> Unit, receive: (String, JSONObject) -> Unit) = coroutineScope {
+    suspend fun observe(id: String, visible: StateFlow<Boolean>, status: (String?) -> Unit,
+                        receive: (String, JSONObject) -> Unit) = coroutineScope {
         // A vanished VPN route can leave the TCP connection half-open indefinitely.
         val watchdog = launch {
             while (isActive) {
                 delay(12000)
-                if (SystemClock.elapsedRealtime() - lastLine > 40000) current?.cancel()
+                if (SystemClock.elapsedRealtime() - lastLine > 40000) pauseEvents()
             }
         }
         try {
-            consume(id, log, receive)
+            consume(id, visible, status, receive)
         } finally {
             lastLine = 0L
             watchdog.cancel()
         }
     }
 
-    private suspend fun consume(id: String, log: (String) -> Unit, receive: (String, JSONObject) -> Unit) {
+    private suspend fun consume(id: String, visible: StateFlow<Boolean>, status: (String?) -> Unit, receive: (String, JSONObject) -> Unit) {
         var last = 0L
         var backoff = 1000L
         while (currentCoroutineContext().isActive) {
+            visible.first { it }
+            val builder = request("/$id/events").header("Accept", "text/event-stream")
+            if (last > 0) builder.header("Last-Event-ID", last.toString())
+            val call = events.newCall(builder.build())
+            lastLine = SystemClock.elapsedRealtime()
+            eventCall = call
+            current = call
             try {
-                val builder = request("/$id/events").header("Accept", "text/event-stream")
-                if (last > 0) builder.header("Last-Event-ID", last.toString())
-                lastLine = SystemClock.elapsedRealtime()
-                execute(builder, events).use { response ->
+                currentCoroutineContext().ensureActive()
+                if (!visible.value) continue
+                checked(call).use { response ->
+                    status(null)
                     val source = response.body!!.source()
                     var number = 0L
                     var type = ""
                     val data = mutableListOf<String>()
-                    while (currentCoroutineContext().isActive) {
+                    while (currentCoroutineContext().isActive && visible.value) {
                         val line = source.readUtf8Line() ?: throw IOException("Stream closed")
                         lastLine = SystemClock.elapsedRealtime()
                         val value = line.substringAfter(':').trimStart()
@@ -124,9 +136,12 @@ class Worker(private val base: String, private val token: String) {
                 }
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
-                log("${e.message} · retrying in ${backoff / 1000}s")
-                withTimeoutOrNull(backoff) { wake.receive() }
-                backoff = minOf(backoff * 2, 30000L)
+                if (!visible.value || call.isCanceled()) continue
+                status("Reconnecting to your PC… Check Tailscale if this persists.")
+                withTimeoutOrNull(backoff) { visible.first { !it } }
+                backoff = if (visible.value) minOf(backoff * 2, 30000L) else 1000L
+            } finally {
+                eventCall = null
             }
         }
     }

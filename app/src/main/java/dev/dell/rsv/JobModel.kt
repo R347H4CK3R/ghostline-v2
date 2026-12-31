@@ -13,7 +13,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
-import java.time.LocalTime
 
 private val Context.store by preferencesDataStore("connection")
 private val baseKey = stringPreferencesKey("base")
@@ -28,6 +27,7 @@ data class Voice(
 data class Screen(
     val loaded: Boolean = false, val base: String = "", val token: String = "",
     val url: String = "", val stage: String = "", val percent: Int = 0,
+    val connectionStatus: String? = null,
     val summary: List<String> = emptyList(),
     val lines: List<String> = emptyList(), val failure: String? = null,
     val voices: List<Voice> = emptyList(), val playing: String? = null,
@@ -176,8 +176,11 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
         log("$time $message", milestone(type, message, data)?.let { "$time  $it" })
     }
 
-    fun foreground() {
-        if (::worker.isInitialized && !state.value.finished) worker.wakeStream()
+    private val visible = MutableStateFlow(false)
+
+    fun visible(value: Boolean) {
+        visible.value = value
+        if (!value && ::worker.isInitialized) worker.pauseEvents()
     }
 
     fun start() = connect(null)
@@ -197,7 +200,9 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
                     it[jobKey] = id
                 }
                 log("Job $id", if (existing == null) "Job started" else "Reconnected · restoring history")
-                worker.observe(id, { log("${LocalTime.now().withNano(0)} $it") }, ::event)
+                worker.observe(id, visible, { status ->
+                    state.update { it.copy(connectionStatus = status) }
+                }, ::event)
             } catch (e: Exception) {
                 ensureActive()
                 state.update { it.copy(stage = "Failed", failure = e.message ?: "Connection failed") }

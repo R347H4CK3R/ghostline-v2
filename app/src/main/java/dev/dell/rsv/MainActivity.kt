@@ -30,7 +30,12 @@ class MainActivity : ComponentActivity() {
     private val model by viewModels<JobModel>()
     override fun onStart() {
         super.onStart()
-        model.foreground()
+        model.visible(true)
+    }
+
+    override fun onStop() {
+        model.visible(false)
+        super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -119,7 +124,7 @@ private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice) -> Unit
     Text("${s.stage}  ·  ${s.percent}%", Modifier.padding(vertical = 12.dp))
     LinearProgressIndicator(progress = { s.percent / 100f }, modifier = Modifier.fillMaxWidth())
     if (!s.finished && s.failure == null) {
-        Text("Runs on your PC. Reopen to catch up.", style = MaterialTheme.typography.bodySmall)
+        Text(s.connectionStatus ?: "Runs on your PC. Reopen to catch up.", style = MaterialTheme.typography.bodySmall)
     }
     s.failure?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
