@@ -2,6 +2,19 @@
 
 A two-screen Android client for a private, single-process FastAPI worker. The Dell handles all media and inference. Clone only voices you own or have explicit permission to use. Each downloaded RSV contains private recordings and reusable voice conditioning data. Keep it private and identify generated speech as synthetic.
 
+## Windows installer for the Dell
+
+For Windows 10 or 11 on x64, run **RSV-Dell-Setup.exe** once and keep the setup console open. This unsigned online installer uses the CPU and needs internet, several GB of free space and administrator approval for missing system components and a Tailscale-only firewall rule. Files go into `%LOCALAPPDATA%\RSVVoice`. It creates a separate installation from manual checkouts. Stop any existing worker on port 8000 first.
+
+1. Sign in to Tailscale on the Dell and Android with access to the same tailnet. Setup checks for the Microsoft Visual C++ runtime and Tailscale, downloads hash-checked private copies of uv, FFmpeg with shared libraries and Deno, and installs Python 3.12, Demucs and the worker dependencies. Approve the Windows prompts for these components.
+2. Use the setup window to accept both Hugging Face model agreements and provide a read token for those models. Model preparation needs another download. If you select **Set up later**, the server can start but voice jobs will need model setup. Stop the worker with Ctrl+C and open **Configure models** in the Start menu.
+3. After the health check, use **Copy URL** and **Copy token** or **Show token** in the Android connection window. Enter the URL and the generated bearer token in the Android app. Keep your Hugging Face token on the Dell. Tokens are stored in plain text in `%LOCALAPPDATA%\RSVVoice\worker\.env`. Protect this file and clear the clipboard after transferring the bearer token.
+4. Leave the worker console open. The desktop shortcut **RSV Voice Worker** starts it again or shows the current connection details. There is no background startup task. Use **Repair setup** after stopping the worker to retry downloads without replacing saved voices or credentials.
+
+This build listens only on the Tailscale IPv4 address. An online health check verifies the local server. The phone still needs tailnet policy access to TCP 8000. Verified profiles persist under `%LOCALAPPDATA%\RSVVoice\worker\voices`. Uninstall from Windows Settings after stopping the worker. Uninstall leaves saved voices, jobs, system packages and caches intact. To remove the narrow firewall exception separately, use elevated PowerShell `Remove-NetFirewallRule -Name RSV-Voice-Tailscale-8000`.
+
+To build the installer locally install NSIS 3 and run `makensis windows/installer.nsi` from the project root. The manual **Build Windows worker installer** GitHub workflow also checks packaged dependencies on a Windows runner. The Android build is separate.
+
 ## Build and install
 
 Create an empty GitHub repository. From this checkout, run the following after replacing OWNER and REPO. If starting from a source ZIP, first run `git init -b main`, `git add .`, `git update-index --chmod=+x gradlew worker/start.sh` and `git commit -m "Initial import"`.

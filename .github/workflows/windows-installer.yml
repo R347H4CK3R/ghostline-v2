@@ -1,0 +1,43 @@
+name: Build Windows worker installer
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile installer and run bootstrap tests
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" windows\installer.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install python-dotenv uvicorn
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python windows\test_bootstrap.py
+      - name: Check packaged worker on Windows without a tailnet or user tokens
+        run: |
+          7z x windows\RSV-Dell-Setup.exe -otest-install -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          . .\test-install\Worker.ps1
+          $env:PATH = "$ffmpeg;$deno;$env:PATH"
+          $ProgressPreference = 'SilentlyContinue'
+          Set-Location -LiteralPath $worker
+          # Exercise local dependencies only. No MSI, system changes or sign-in.
+          Install-Dependencies -LocalOnly
+          if ((Get-Setting 'API_TOKEN').Length -ne 32) { throw 'Expected private API token' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RSV-Dell-Setup
+          path: windows/RSV-Dell-Setup.exe
+          if-no-files-found: error
