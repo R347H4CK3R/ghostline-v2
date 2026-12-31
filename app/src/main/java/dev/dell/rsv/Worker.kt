@@ -64,6 +64,15 @@ class Worker(private val base: String, private val token: String) {
 
     @Volatile private var lastLine = 0L
 
+    private val wake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    fun wakeStream() {
+        if (lastLine != 0L && SystemClock.elapsedRealtime() - lastLine > 15000) {
+            wake.trySend(Unit)
+            current?.cancel()
+        }
+    }
+
     suspend fun observe(id: String, log: (String) -> Unit, receive: (String, JSONObject) -> Unit) = coroutineScope {
         // A vanished VPN route can leave the TCP connection half-open indefinitely.
         val watchdog = launch {
@@ -75,6 +84,7 @@ class Worker(private val base: String, private val token: String) {
         try {
             consume(id, log, receive)
         } finally {
+            lastLine = 0L
             watchdog.cancel()
         }
     }
@@ -115,7 +125,7 @@ class Worker(private val base: String, private val token: String) {
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
                 log("${e.message} · retrying in ${backoff / 1000}s")
-                delay(backoff)
+                withTimeoutOrNull(backoff) { wake.receive() }
                 backoff = minOf(backoff * 2, 30000L)
             }
         }

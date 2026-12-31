@@ -28,6 +28,11 @@ import androidx.compose.ui.unit.sp
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<JobModel>()
+    override fun onStart() {
+        super.onStart()
+        model.foreground()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -91,22 +96,34 @@ private fun Connection(s: Screen, model: JobModel) {
 
 @Composable
 private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice) -> Unit) {
-    BackHandler { model.back() }
+    val activity = LocalContext.current as android.app.Activity
+    BackHandler {
+        if (s.finished || s.failure != null) model.back() else activity.moveTaskToBack(true)
+    }
     val clipboard = checkNotNull(LocalContext.current.getSystemService(ClipboardManager::class.java))
+    var full by remember { mutableStateOf(false) }
+    val lines = if (full) s.lines else s.summary
     val scroll = rememberLazyListState()
     val reviewing = s.stage == "Review voices"
-    LaunchedEffect(s.lines.size, reviewing) {
+    LaunchedEffect(lines.size, reviewing, s.finished, full) {
         if (reviewing) {
             val next = s.voices.indexOfFirst { it.result == null }
             if (next >= 0) scroll.scrollToItem(next)
-        } else if (s.lines.isNotEmpty() && !scroll.isScrollInProgress) scroll.scrollToItem(s.lines.lastIndex + if (!s.finished) 0 else s.voices.count { it.hash != null })
+        } else if (lines.isNotEmpty() && !scroll.isScrollInProgress) scroll.scrollToItem(lines.lastIndex + if (!s.finished) 0 else s.voices.count { it.hash != null })
     }
-    Text("Verbose status", style = MaterialTheme.typography.headlineMedium)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(if (full) "Full log" else "Job summary", style = MaterialTheme.typography.titleLarge)
+        TextButton({ full = !full }) { Text(if (full) "Summary" else "Full log") }
+    }
     Text("${s.stage}  ·  ${s.percent}%", Modifier.padding(vertical = 12.dp))
     LinearProgressIndicator(progress = { s.percent / 100f }, modifier = Modifier.fillMaxWidth())
+    if (!s.finished && s.failure == null) {
+        Text("Runs on your PC. Reopen to catch up.", style = MaterialTheme.typography.bodySmall)
+    }
     s.failure?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton({ clipboard.setPrimaryClip(ClipData.newPlainText("RVC logs", s.lines.joinToString("\n"))) }) { Text("Copy Logs") }
+        TextButton({ clipboard.setPrimaryClip(ClipData.newPlainText("RVC logs", lines.joinToString("\n").takeLast(350000))) }) { Text("Copy Logs") }
         TextButton(model::clear) { Text("Clear") }
         TextButton(model::back) { Text(if (s.failure != null || s.finished) "Back" else "Cancel") }
     }
@@ -138,9 +155,11 @@ private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice) -> Unit
                 }
             }
         }
-        items(s.lines) { line ->
-            Text(line, color = Color(0xFFBDEADB), fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp, lineHeight = 17.sp)
+        items(lines) { line ->
+            Text(line, Modifier.padding(bottom = if (full) 0.dp else 8.dp),
+                color = if ("Warning ·" in line) Color(0xFFFFCA80) else Color(0xFFBDEADB),
+                fontFamily = if (full) FontFamily.Monospace else FontFamily.Default,
+                fontSize = if (full) 12.sp else 15.sp, lineHeight = if (full) 17.sp else 21.sp)
         }
         if (s.finished) {
             items(s.voices.filter { it.hash != null }) { voice ->

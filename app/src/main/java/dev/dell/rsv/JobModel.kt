@@ -17,6 +17,7 @@ import java.time.LocalTime
 
 private val Context.store by preferencesDataStore("connection")
 private val baseKey = stringPreferencesKey("base")
+private val jobKey = stringPreferencesKey("active_job")
 private val tokenKey = stringPreferencesKey("token")
 
 data class Voice(
@@ -27,6 +28,7 @@ data class Voice(
 data class Screen(
     val loaded: Boolean = false, val base: String = "", val token: String = "",
     val url: String = "", val stage: String = "", val percent: Int = 0,
+    val summary: List<String> = emptyList(),
     val lines: List<String> = emptyList(), val failure: String? = null,
     val voices: List<Voice> = emptyList(), val playing: String? = null,
     val reviewing: String? = null,
@@ -65,6 +67,8 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val prefs = app.store.data.first()
             state.update { it.copy(loaded = true, base = prefs[baseKey].orEmpty(), token = prefs[tokenKey].orEmpty()) }
+            prefs[jobKey]?.takeIf { it.matches(Regex("[a-f0-9]{32}")) && state.value.validBase }
+                ?.let { connect(it) }
         }
     }
 
@@ -76,9 +80,55 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun video(value: String) = state.update { it.copy(url = value) }
-    fun clear() = state.update { it.copy(lines = emptyList()) }
+    fun clear() = state.update { it.copy(lines = emptyList(), summary = emptyList()) }
     fun notice(value: String?) = state.update { it.copy(notice = value) }
-    private fun log(line: String) = state.update { it.copy(lines = it.lines + line) }
+    private val clock = java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss")
+        .withZone(java.time.ZoneId.systemDefault())
+    private val plan = Regex("Training RVC v2 for (\\d+) epochs")
+    private val pass = Regex("""voice_\w+ \| epoch=(\d+) \| step=\d+ \| time=.*""")
+    private var total = 0
+    private var label = ""
+    private var initial = 0
+
+    private fun log(line: String, brief: String? = line) = state.update {
+        it.copy(lines = it.lines + line, summary = if (brief == null) it.summary else it.summary + brief)
+    }
+
+    private fun milestone(type: String, message: String, data: JSONObject): String? {
+        if (type == "progress") {
+            if (" · epoch " in message) return null
+            label = data.getString("stage")
+            initial = data.getInt("percent")
+            total = 0
+            return message
+        }
+        if (type == "reviewed") return if (data.getBoolean("verified"))
+            "Verified ${data.getString("name")}" else "Skipped a sample"
+        if (type != "log") return message
+        val line = data.getString("message")
+        plan.matchEntire(line)?.let {
+            total = it.groupValues[1].toInt()
+            return "Training started · $total passes"
+        }
+        pass.matchEntire(line)?.let {
+            val n = it.groupValues[1].toInt()
+            if (total > 0) {
+                val count = state.value.voices.count { v -> v.result == "Verified" || v.result == "Trained" }.coerceAtLeast(1)
+                state.update { s -> s.copy(stage = "$label · pass $n of $total",
+                    percent = maxOf(s.percent, (initial + 63 * n / total / count).coerceAtMost(99))) }
+                if (n == 1 || n % 10 == 0 || n == total) return "Finished pass $n of $total"
+            }
+        }
+        return when {
+            line.startsWith("Demucs unavailable") -> "Warning · Vocal separation failed. Background sound may remain."
+            line.startsWith("Preparing the RVC") -> "Preparing voice clips"
+            line.startsWith("Extracting RMVPE") -> "Analyzing pitch and speech"
+            line.startsWith("Saved index file") -> "Voice index ready"
+            line.startsWith("Training plan:") || line.startsWith("Validated epoch") -> line
+            data.optString("level") == "error" || "Error:" in line -> "Warning · $line"
+            else -> null
+        }
+    }
 
     private fun event(type: String, data: JSONObject) {
         val message = when (type) {
@@ -122,19 +172,31 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
             }
             else -> "[${data.optString("level")}] ${data.getString("message")}"
         }
-        log("${data.getString("timestamp").substringAfter('T').take(8)} $message")
+        val time = clock.format(java.time.Instant.parse(data.getString("timestamp")))
+        log("$time $message", milestone(type, message, data)?.let { "$time  $it" })
     }
 
-    fun start() {
+    fun foreground() {
+        if (::worker.isInitialized && !state.value.finished) worker.wakeStream()
+    }
+
+    fun start() = connect(null)
+
+    private fun connect(existing: String?) {
         val s = state.value
         if (s.stage.isNotEmpty()) return
         worker = Worker(s.base.trim().trimEnd('/'), s.token.trim())
         reviewClient = Worker(s.base.trim().trimEnd('/'), s.token.trim())
-        state.update { it.copy(stage = "Connecting") }
+        state.update { it.copy(stage = if (existing == null) "Connecting" else "Restoring job") }
         task = viewModelScope.launch(Dispatchers.IO) {
             try {
-                id = worker.start(s.url.trim())
-                log("Job $id")
+                id = existing ?: worker.start(s.url.trim())
+                if (existing == null) app.store.edit {
+                    it[baseKey] = s.base
+                    it[tokenKey] = s.token
+                    it[jobKey] = id
+                }
+                log("Job $id", if (existing == null) "Job started" else "Reconnected · restoring history")
                 worker.observe(id, { log("${LocalTime.now().withNano(0)} $it") }, ::event)
             } catch (e: Exception) {
                 ensureActive()
@@ -227,11 +289,12 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
             task?.cancel()
             if (id.isNotEmpty()) worker.current?.cancel()
             task?.join()
-            val warning = if (id.isNotEmpty() && !s.finished) {
+            val warning = if (id.isNotEmpty() && !s.finished && s.failure == null) {
                 withContext(Dispatchers.IO) {
                     runCatching { worker.delete(id) }.exceptionOrNull()?.let { "Cleanup failed · ${it.message}" }
                 }
             } else null
+            app.store.edit { it.remove(jobKey) }
             id = ""
             state.value = Screen(true, s.base, s.token, s.url, notice = warning)
         }
