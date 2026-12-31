@@ -43,6 +43,16 @@ def package(weights, index, destination, name, epochs):
             raise ValueError("RVC ZIP verification failed")
 
 
+def epoch_count(limit, clips, batch, target):
+    """Approximate optimizer updates. Applio pads batches inside length buckets."""
+    if target < 0:
+        raise ValueError("RVC_TARGET_STEPS must be nonnegative")
+    if not target:
+        return limit
+    steps = max(1, (clips + batch - 1) // batch)
+    return min(limit, max(25, (target + steps - 1) // steps))
+
+
 def train(speaker, destination, name):
     engine = Path(os.environ.get("APPLIO_ROOT", ENGINE)).resolve()
     if not (engine / "backend/architectures/rvc/train.py").exists():
@@ -74,10 +84,15 @@ def train(speaker, destination, name):
     run("backend/train/extract/extract.py", exp, "rmvpe", 1, gpu, 40000,
         "contentvec", "None", 2)
     run("backend/train/process/extract_index.py", exp, "Faiss")
+    batch = 1 if gpu != "-" else 2
+    clips = len((exp / "filelist.txt").read_bytes().splitlines())
+    target = int(os.getenv("RVC_TARGET_STEPS", "2000"))
+    epochs = epoch_count(epochs, clips, batch, target)
+    print(f"Training plan: {clips} clips, batch size {batch}, {epochs} passes", flush=True)
     base = engine / "models/pretraineds/rvc/hifi-gan"
     print(f"Training RVC v2 for {epochs} epochs", flush=True)
     run("backend/architectures/rvc/train.py", speaker, epochs, epochs,
-        base / "f0G40k.pth", base / "f0D40k.pth", gpu, 1 if gpu != "-" else 2, 40000,
+        base / "f0G40k.pth", base / "f0D40k.pth", gpu, batch, 40000,
         True, True, False, False, "HiFi-GAN", gpu != "-")
     matches = list(exp.glob(f"{speaker}_{epochs}e_*s.pth"))
     if len(matches) != 1:

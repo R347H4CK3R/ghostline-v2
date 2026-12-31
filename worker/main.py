@@ -66,6 +66,8 @@ class Job:
         self.speakers = []
         self.error = self.finished = None
         self.task = None
+        self.training_stage = None
+        self.epochs = 0
 
     def emit(self, kind, **data):
         data["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -90,6 +92,18 @@ class Job:
             except TimeoutError:
                 yield ": keepalive\n\n"
 
+    def training_progress(self, line):
+        plan = re.fullmatch(r"Training RVC v2 for (\d+) epochs", line)
+        if plan:
+            self.epochs = int(plan[1])
+        completed = re.match(r"voice_\w+ \| epoch=(\d+) \| step=\d+ \| time=", line)
+        if completed and self.epochs:
+            epoch = min(int(completed[1]), self.epochs)
+            start, end, label = self.training_stage
+            self.progress = start + (end - start) * epoch // self.epochs
+            self.emit("progress", stage=f"{label} · epoch {epoch}/{self.epochs}",
+                      percent=self.progress)
+
     async def read(self, pipe, level):
         pending = ""
         while block := await pipe.read(8192):
@@ -100,7 +114,9 @@ class Job:
                 if level == "stdout" and match:
                     self.progress = int(match[1])
                     self.emit("progress", stage=match[2], percent=self.progress)
-                elif line:
+                elif line.strip():
+                    if level == "stdout" and self.training_stage:
+                        self.training_progress(line)
                     self.emit("log", level=level, message=line)
         if pending:
             self.emit("log", level=level, message=pending)
@@ -172,8 +188,10 @@ class Job:
             async with slot:
                 for i, (speaker, decision) in enumerate(selected):
                     self.progress = 36 + i * 63 // len(selected)
-                    self.emit("progress", stage=f"Training {decision['name']} ({i+1}/{len(selected)})",
-                              percent=self.progress)
+                    label = f"Training {decision['name']} ({i+1}/{len(selected)})"
+                    self.training_stage = (self.progress, 36 + (i+1) * 63 // len(selected), label)
+                    self.epochs = 0
+                    self.emit("progress", stage=label, percent=self.progress)
                     try:
                         await self.train_voice(speaker, decision)
                     except Exception as exc:

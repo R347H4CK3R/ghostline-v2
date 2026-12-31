@@ -29,6 +29,10 @@ def preflight():
     import sherpa_onnx
     import yt_dlp
     import demucs
+    import tempfile
+    from demucs.audio import save_audio
+    with tempfile.TemporaryDirectory() as tmp:
+        save_audio(torch.zeros(2, 4410), str(Path(tmp) / "vocals.wav"), samplerate=44100)
     import main
     print("Worker dependencies loaded. Torch", torch.__version__)
 

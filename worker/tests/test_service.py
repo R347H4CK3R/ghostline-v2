@@ -154,3 +154,22 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)
+
+
+class TrainingPlanTest(unittest.TestCase):
+    def test_adaptive_epochs(self):
+        from pipeline.train_rvc import epoch_count
+        self.assertEqual(epoch_count(100, 19, 1, 2000), 100)
+        self.assertEqual(epoch_count(100, 110, 1, 2000), 25)
+        self.assertEqual(epoch_count(100, 100, 2, 2000), 40)
+        self.assertEqual(epoch_count(100, 110, 1, 0), 100)
+        self.assertEqual(epoch_count(1, 5, 2, 2000), 1)
+
+    def test_epoch_progress(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(main, "ROOT", Path(tmp)):
+            job = main.Job()
+            job.training_stage = (36, 57, "Training guest (1/3)")
+            job.training_progress("Training RVC v2 for 100 epochs")
+            job.training_progress("voice_6_face_40 | epoch=44 | step=836 | time=22:12:04")
+            self.assertEqual(job.progress, 45)
+            self.assertIn("epoch 44/100", job.events[-1])
