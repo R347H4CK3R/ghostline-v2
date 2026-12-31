@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity() {
 private fun Connection(s: Screen, model: JobModel) {
     val clipboard = checkNotNull(LocalContext.current.getSystemService(ClipboardManager::class.java))
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("RSV", style = MaterialTheme.typography.headlineLarge)
+        Text("RSV Voice Cloner", style = MaterialTheme.typography.headlineLarge)
         Text("Worker connection", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(s.base, { model.connection(it, s.token) }, Modifier.fillMaxWidth(),
             enabled = s.loaded, label = { Text("Worker base URL") }, singleLine = true,
@@ -77,6 +77,7 @@ private fun Connection(s: Screen, model: JobModel) {
         OutlinedTextField(s.url, model::video, Modifier.fillMaxWidth(),
             label = { Text("YouTube URL") }, maxLines = 3,
             isError = s.url.isNotEmpty() && !s.validVideo)
+        Text("Use only voices you have permission to clone.", style = MaterialTheme.typography.bodySmall)
         Row(Modifier.align(Alignment.End)) {
             TextButton({ model.video(clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()) }) { Text("Paste") }
             TextButton({ model.video("") }) { Text("Clear") }

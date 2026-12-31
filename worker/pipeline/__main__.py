@@ -7,6 +7,7 @@ from .ingest import ingest
 from .rsv_compiler import compile_rsv, verify_rsv
 from .separation import separate
 from .wav_exporter import export
+from .voice import profiles
 
 
 def stage(percent, label):
@@ -31,6 +32,8 @@ def main(url):
     groups = group(audio, device)
     stage(75, "Exporting stems")
     stems = export(audio, groups)
+    stage(84, "Cloning voices")
+    stems = profiles(stems)
     stage(90, "Compiling RSV")
     path = compile_rsv(stems, Path("export/output.rsv"), {
         "job_id": Path.cwd().name, "source_url": url, "source_metadata": metadata})

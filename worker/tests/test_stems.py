@@ -8,10 +8,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from pipeline.ingest import ffmpeg
+from pipeline.diarization import solo_turns
 from pipeline.wav_exporter import export
 
 
 class StemTest(unittest.TestCase):
+    def test_overlap_never_conditions_both_voices(self):
+        self.assertEqual(solo_turns({"a": [(0, 3)], "b": [(2, 4)]}),
+                         {"a": [(0, 2)], "b": [(3, 4)]})
+
     def test_two_turns_preserve_timeline(self):
         with (tempfile.TemporaryDirectory() as tmp, chdir(tmp),
               patch.dict(os.environ, OUTPUT_CHANNELS="2", OUTPUT_SAMPLE_RATE="16000",

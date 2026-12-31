@@ -1,6 +1,6 @@
-# RSV
+# RSV Voice Cloner
 
-A two-screen Android client for a private, single-process FastAPI worker. The Dell handles all media and inference. Use only videos you have permission to process.
+A two-screen Android client for a private, single-process FastAPI worker. The Dell handles all media and inference. Clone only voices you own or have explicit permission to use. Each downloaded RSV contains private recordings and reusable voice conditioning data. Keep it private and identify generated speech as synthetic.
 
 ## Build and install
 
@@ -29,16 +29,34 @@ Connect the phone and Dell to the same Tailscale network. On the Dell run `tails
 
 Install Python 3.11 or 3.12, FFmpeg with ffprobe, and Deno on PATH. Current yt-dlp releases use Deno for YouTube JavaScript challenges. From `worker/`, copy `.env.example` to `.env`. Set a long random ASCII `API_TOKEN` (strongly recommended). Blank disables authentication. Health is always public.
 
+Accept the gated model conditions for [Pocket TTS](https://huggingface.co/kyutai/pocket-tts) and [pyannote Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1). Put a read token with access to both in `HF_TOKEN` on the Dell. Keep it separate from the app's API token. First use downloads model weights. If processing one known speaker, `SINGLE_SPEAKER=1` skips pyannote and requires only Pocket TTS access. Never use this setting for mixed speakers.
+
+The worker pins Torch and torchaudio 2.8 with TorchCodec 0.7. Use FFmpeg 7 with shared libraries on PATH. To select a specific Torch build, create and activate `.venv` first, then install `python -m pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu` (replace `cpu` with `cu128` for supported NVIDIA drivers).
+
 Run `./start.sh` (Linux) or `.\start.ps1` (Windows PowerShell). Both create a venv and install dependencies. Use a single Uvicorn process. For a CPU container from this directory use `docker build -t rsv-worker .` then `docker run --rm --env-file .env -p "$(tailscale ip -4):8000:8000" rsv-worker` on Linux. The base container includes FFmpeg and Deno without ML weights. With a private package proxy, pass `--secret id=ca_bundle,src=/etc/ssl/certs/ca-certificates.crt` to Docker BuildKit to trust the host CA bundle during pip installation.
 
 Check `http://<Dell-IP>:8000/health` from the phone. In RSV enter `http://<Dell-IP>:8000` or `http://dell-hostname:8000`, enter the token without the Bearer prefix, paste a video URL and tap **Start**. Only use HTTP within the encrypted tailnet. DataStore persists connection settings unencrypted in app-private storage. Keep the app open. **Cancel** requests deletion. **Download .rsv** checks SHA-256 and saves in Downloads. Android 8–9 require storage permission.
 
+## Speak new text
+
+The status log shows the job ID and speaker IDs. The completed event and `GET /jobs/{id}` also list `speakers`. Choose one of those exact IDs. This example assumes the shell variables DELL, JOB and API_TOKEN are set. Omit the Authorization header if authentication is disabled.
+
+```sh
+curl --fail-with-body "http://$DELL:8000/jobs/$JOB/speak" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"speaker":"voice_1","text":"This is synthetic speech from my private voice profile."}' \
+  --output synthetic.wav
+```
+
+The endpoint generates English PCM WAV on the Dell for a completed job until it expires. Requests are serialized with processing, limited to 2,000 characters and split on word boundaries. After expiry, use a saved archive on the Dell from the activated worker venv with `python -m pipeline.voice /path/to/output.rsv voice_1 "New words" synthetic.wav`. Use only trusted archives. Model access or cached weights are still required. The client only downloads RSV files.
+
 ## Processing options
 
-- The basic installation runs unattended with an FFmpeg speech-band filter and a single unassigned stem. Music and effects can remain. For isolated voices and speaker grouping, stop the worker, activate its venv and install compatible PyTorch and torchaudio builds from pytorch.org for CPU or your NVIDIA driver, then run `python -m pip install demucs "pyannote.audio>=4,<5"`. Accept the [community-1 model conditions](https://huggingface.co/pyannote/speaker-diarization-community-1) and set a read-only Hugging Face token in `HF_TOKEN`. First use downloads weights. Demucs runs when installed. HF_TOKEN enables pyannote and OpenCV matching. An invalid model configuration fails the job.
-- `DEVICE=auto` selects CUDA when Torch detects it. Force `cpu` or `cuda` as appropriate. OpenCV samples about four frames per second and associates lower-face motion with speaker turns. Labels identify voice clusters and likely local face tracks. Cuts, offscreen dialogue and overlapping speakers can cause ambiguity. Overlapping turns share the same mixed vocals.
+- For vocal isolation, activate the worker venv and install `python -m pip install demucs`. Without Demucs, FFmpeg filters the speech band. Background sounds can affect the profile. The worker encodes up to 10 seconds of normalized, silence-trimmed audio per speaker as Pocket TTS English conditioning state, using a shared model. Insufficient speech, clipping, silence or unavailable cloning weights fail the job. No per-speaker model training occurs.
+- The design follows [Ghostline's reference validation](https://github.com/R347H4CK3R/Ghostline/blob/main/docs/PRIVATE-VOICE-SYNC.md) and [complete-word generation](https://github.com/R347H4CK3R/Ghostline/blob/main/docs/CHARACTER-TEST-KIT.md). This is an independent Python implementation. The profiles are specific to Pocket TTS 4.0.1 and cannot be imported as Ghostline F5 packs. No private voices are bundled.
+- `DEVICE=auto` selects CUDA when Torch detects it for separation and diarization. Pocket TTS runs on CPU. Force `cpu` or `cuda` as appropriate. OpenCV samples about four frames per second and associates lower-face motion with speaker turns. Labels identify voice clusters and likely local face tracks. Cuts, offscreen dialogue and overlapping speakers can cause ambiguity. Detected overlap is excluded from both stems to reduce cross-talk in the profiles.
 - `OUTPUT_SAMPLE_RATE=44100`, `OUTPUT_CHANNELS=1` (or 2) and `TRIM_SILENCE=0` preserve timing by default. Set trimming to 1 for compact stems that lose timeline alignment.
-- The worker serializes jobs. Verified output is a ZIP prefixed by `RSV1\x00` with UTF-8 manifest.json and stems/*.wav. Successful jobs discard intermediates immediately. `JOB_TTL_SECONDS` defaults to 86400 after completion or failure. Expired directories are swept within 30 seconds. Job IDs and replay logs live in memory and are lost on restart. Orphan folders expire by modification time. DELETE /jobs/{id} removes a job immediately.
+- The worker serializes jobs. Verified output is a ZIP prefixed by `RSV1\x00` with UTF-8 manifest.json plus `stems/*.wav` and `profiles/*.safetensors`. The manifest records the engine ID and SHA-256 for each profile. Successful jobs discard intermediates immediately. `JOB_TTL_SECONDS` defaults to 86400 after completion or failure. Expired directories are swept within 30 seconds. Job IDs and replay logs live in memory and are lost on restart. Orphan folders expire by modification time. DELETE /jobs/{id} removes a job immediately.
 
 ## Tests
 

@@ -4,9 +4,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /worker
 COPY requirements.txt .
-RUN --mount=type=secret,id=ca_bundle,target=/etc/ssl/certs/ca-certificates.crt pip install --no-cache-dir -r requirements.txt && useradd -m worker && mkdir jobs && chown worker jobs
-COPY pipeline/ pipeline/
-COPY main.py .
+RUN --mount=type=secret,id=ca_bundle,target=/etc/ssl/certs/ca-certificates.crt pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0 && \
+    pip install --no-cache-dir -r requirements.txt && useradd -m worker && mkdir jobs && chown worker jobs
+COPY --chown=worker pipeline/ pipeline/
+COPY --chown=worker main.py .
 USER worker
 EXPOSE 8000
 CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

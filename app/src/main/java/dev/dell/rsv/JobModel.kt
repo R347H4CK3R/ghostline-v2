@@ -80,7 +80,8 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
             "done" -> {
                 check(data.getString("status") == "completed")
                 state.update { it.copy(hash = data.getString("sha256"), stage = "Completed", percent = 100) }
-                "${data.getString("rsv_filename")} · ${data.getLong("size_bytes")} bytes"
+                val speakers = data.optJSONArray("speakers")?.join(", ") ?: ""
+                "${data.getString("rsv_filename")} · ${data.getLong("size_bytes")} bytes\nJob $id\nSpeakers $speakers"
             }
             "error" -> data.getString("message").also { msg ->
                 state.update { it.copy(failure = msg, stage = "Failed") }
@@ -98,6 +99,7 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
         task = viewModelScope.launch(Dispatchers.IO) {
             try {
                 id = worker.start(s.url.trim())
+                log("Job $id")
                 worker.observe(id, { log("${LocalTime.now().withNano(0)} $it") }, ::event)
             } catch (e: Exception) {
                 ensureActive()

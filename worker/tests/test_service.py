@@ -19,12 +19,21 @@ from unittest.mock import patch
 from pipeline import ingest
 from pipeline.__main__ import main
 os.environ.pop('HF_TOKEN', None)
+os.environ['SINGLE_SPEAKER'] = '1'
+from types import SimpleNamespace
+class FakeModel:
+    def get_state_for_audio_prompt(self, path):
+        assert path.read_bytes()[:4] == b'RIFF'
+        return b'test-profile'
+sys.modules['pocket_tts'] = SimpleNamespace(export_model_state=lambda state, path: Path(path).write_bytes(state))
+import pipeline.voice
+pipeline.voice.load = FakeModel
 os.environ['DEVICE'] = 'cpu'
 original = ingest.run
 def local(*args):
     if 'yt_dlp' in args:
         original('ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=size=160x120',
-                 '-f', 'lavfi', '-i', 'sine=frequency=400', '-t', '1', 'source.mkv')
+                 '-f', 'lavfi', '-i', 'sine=frequency=400', '-t', '2', 'source.mkv')
         Path('path.txt').write_text('source.mkv')
     else:
         original(*args)
@@ -62,6 +71,18 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(replay.text.strip(), frames[-1])
             done = json.loads(frames[-1].split("data: ")[1])
             self.assertTrue(client.get(path).json()["rsv_ready"])
+            self.assertEqual(done["speakers"], ["voice_1"])
+            speech = {"speaker": "voice_1", "text": "Testing a new sentence."}
+            self.assertEqual(client.post(path + "/speak", json=dict(speech, speaker="../")).status_code, 404)
+            from pipeline.rsv_compiler import read_profile
+            def render(output, speaker, text):
+                self.assertEqual(read_profile(output, speaker), b"test-profile")
+                self.assertEqual(text, speech["text"])
+                return b"RIFF"
+            with patch.object(main, "speak", render):
+                spoken = client.post(path + "/speak", json=speech)
+                self.assertEqual(spoken.headers["content-type"], "audio/wav")
+                self.assertEqual(spoken.content, b"RIFF")
             data = client.get(path + "/rsv").content
             self.assertEqual(hashlib.sha256(data).hexdigest(), done["sha256"])
             folder = Path(tmp) / job

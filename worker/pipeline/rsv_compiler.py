@@ -1,5 +1,6 @@
 """RSV1 is a prefixed ZIP with uncompressed PCM members."""
 import hashlib
+import io
 import json
 import re
 import wave
@@ -14,6 +15,31 @@ MAGIC = b"RSV1\x00"
 class CharacterStem:
     name: str
     path: Path
+    profile: Path | None = None
+
+
+ENGINE = "pocket-tts-4.0.1/english"
+
+
+def profile_info(name, stream):
+    return {"engine": ENGINE, "file": f"profiles/{name}.safetensors",
+            "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+
+
+def speakers(path):
+    with zipfile.ZipFile(path) as archive:
+        return [e["name"] for e in json.loads(archive.read("manifest.json"))["characters"]
+                if "profile" in e]
+
+
+def read_profile(path, speaker):
+    with zipfile.ZipFile(path) as archive:
+        entries = json.loads(archive.read("manifest.json"))["characters"]
+        info = next(e["profile"] for e in entries if e["name"] == speaker)
+        data = archive.read(info["file"])
+        if not data or info != profile_info(speaker, io.BytesIO(data)):
+            raise ValueError("Profile integrity or version check failed")
+        return data
 
 
 def describe(stream):
@@ -42,6 +68,15 @@ def compile_rsv(stems: list[CharacterStem], out_path: Path, metadata: dict) -> P
                 with stem.path.open("rb") as stream:
                     characters.append(dict(name=stem.name, file=member, **describe(stream)))
                 archive.write(stem.path, member)
+                if stem.profile:
+                    if not re.fullmatch(r"[\w-]+", stem.name) or not stem.profile.stat().st_size:
+                        raise ValueError("Invalid voice profile")
+                    with stem.profile.open("rb") as stream:
+                        info = profile_info(stem.name, stream)
+                    if info["file"] in archive.namelist():
+                        raise ValueError("Repeated speaker")
+                    characters[-1]["profile"] = info
+                    archive.write(stem.profile, info["file"])
             archive.writestr("manifest.json", json.dumps(
                 {**metadata, "characters": characters}, ensure_ascii=False).encode())
     return out_path
@@ -60,6 +95,18 @@ def verify_rsv(path: Path) -> bool:
                     if member in expected or not re.fullmatch(r"stems/[\w-]+\.wav", member):
                         return False
                     expected.add(member)
+                    if "profile" in entry:
+                        info = entry.pop("profile")
+                        voice = info["file"]
+                        if voice in expected or not re.fullmatch(r"profiles/[\w-]+\.safetensors", voice):
+                            return False
+                        expected.add(voice)
+                        with archive.open(voice) as stream:
+                            if not stream.read(1):
+                                return False
+                            stream.seek(0)
+                            if info != profile_info(entry["name"], stream):
+                                return False
                     with archive.open(member) as stream:
                         if entry != dict(name=entry["name"], file=member, **describe(stream)):
                             return False

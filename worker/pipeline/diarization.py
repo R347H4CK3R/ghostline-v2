@@ -45,11 +45,32 @@ def active_faces():
     return samples
 
 
+def solo_turns(clusters):
+    """Keep only intervals where exactly one distinct speaker is active."""
+    edges = defaultdict(Counter)
+    for speaker, ranges in clusters.items():
+        for start, end in ranges:
+            edges[start][speaker] += 1
+            edges[end][speaker] -= 1
+    active = Counter()
+    solo = {speaker: [] for speaker in clusters}
+    previous = 0
+    for timestamp in sorted(edges):
+        if len(active) == 1:
+            speaker = next(iter(active))
+            solo[speaker].append((previous, timestamp))
+        active += edges[timestamp]
+        previous = timestamp
+    return solo
+
+
 def group(audio, device):
     token = os.getenv("HF_TOKEN")
+    if os.getenv("SINGLE_SPEAKER") == "1":
+        print("Single-speaker mode: using the entire voice track.")
+        return {"voice_1": None}
     if not token:
-        print("No HF_TOKEN. Exporting one unassigned voice track.")
-        return {"unassigned": None}
+        raise ValueError("Set HF_TOKEN for speaker diarization and Pocket TTS.")
     import torch
     from pyannote.audio import Pipeline
     model = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
@@ -62,7 +83,9 @@ def group(audio, device):
         clusters[speaker].append((turn.start, turn.end))
         votes[speaker].update(face for t, face in faces if turn.start <= t < turn.end)
     result = {}
-    for i, (speaker, ranges) in enumerate(clusters.items(), 1):
+    for i, (speaker, ranges) in enumerate(solo_turns(clusters).items(), 1):
+        if not ranges:
+            raise ValueError(f"{speaker} has no speech without overlap")
         match = votes[speaker].most_common(1)
         label = f"voice_{i}" + (f"_face_{match[0][0]}" if match else "")
         print(speaker, "->", label, len(ranges), "segments")
