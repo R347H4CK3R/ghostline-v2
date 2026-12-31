@@ -64,22 +64,47 @@ def solo_turns(clusters):
     return solo
 
 
+def public_turns(audio):
+    import numpy as np
+    import sherpa_onnx as so
+    from prepare_rvc import BASE
+    from .ingest import ffmpeg
+
+    config = so.OfflineSpeakerDiarizationConfig(
+        segmentation=so.OfflineSpeakerSegmentationModelConfig(
+            pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(
+                model=str(BASE / "reverb-model.onnx"), window_shift_ratio=0.1),
+            num_threads=2),
+        embedding=so.SpeakerEmbeddingExtractorConfig(
+            model=str(BASE / "campplus.onnx"), num_threads=2),
+        clustering=so.FastClusteringConfig(num_clusters=-1, threshold=0.5),
+        min_duration_on=0.3, min_duration_off=0.5)
+    if not config.validate():
+        raise RuntimeError("Missing speaker models. Run prepare_rvc.py or Repair setup.")
+    model = so.OfflineSpeakerDiarization(config)
+    ffmpeg("-i", audio, "-ac", "1", "-ar", str(model.sample_rate), "-f", "f32le", "segments.pcm")
+    data = np.fromfile("segments.pcm", dtype="<f4")
+    return [(turn, None, turn.speaker) for turn in model.process(data).sort_by_start_time()]
+
+
 def group(audio, device):
-    token = os.getenv("HF_TOKEN")
     if os.getenv("SINGLE_SPEAKER") == "1":
         print("Single-speaker mode: using the entire voice track.")
         return {"voice_1": None}
-    if not token:
-        raise ValueError("Set HF_TOKEN for speaker diarization and Pocket TTS.")
-    import torch
-    from pyannote.audio import Pipeline
-    model = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
-    model.to(torch.device(device))
-    turns = model(str(audio)).speaker_diarization
+    if os.getenv("DIARIZER") == "pyannote":
+        import torch
+        from pyannote.audio import Pipeline
+        model = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1",
+                                         token=os.environ["HF_TOKEN"])
+        model.to(torch.device(device))
+        turns = model(str(audio)).speaker_diarization.itertracks(yield_label=True)
+    else:
+        print("Local Reverb and CAM++ speaker detection")
+        turns = public_turns(audio)
     faces = active_faces()
     clusters = defaultdict(list)
     votes = defaultdict(Counter)
-    for turn, _, speaker in turns.itertracks(yield_label=True):
+    for turn, _, speaker in turns:
         clusters[speaker].append((turn.start, turn.end))
         votes[speaker].update(face for t, face in faces if turn.start <= t < turn.end)
     result = {}

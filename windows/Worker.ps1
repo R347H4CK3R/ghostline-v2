@@ -154,40 +154,7 @@ function Add-Field($Panel, $Kind, $Text, $X, $Y, $Width, $Height) {
     return $widget
 }
 
-function Show-ModelSetup {
-    $form = New-Panel 'Ghostline v2 | Voice model access' 352
-    $heading = Add-Field $form Label 'Authorize speaker recognition' 22 18 520 36
-    $heading.Font = New-Object Drawing.Font('Segoe UI Semibold',15)
-    $null = Add-Field $form Label 'Sign in to Hugging Face, accept the model agreement and create a read token with access to Community-1.' 24 65 510 48
-    $pyannote = Add-Field $form LinkLabel '1. Community-1' 24 118 220 30
-    $pyannote.Add_Click({Start-Process 'https://huggingface.co/pyannote/speaker-diarization-community-1'})
-    $tokens = Add-Field $form LinkLabel '2. Create token' 280 118 225 30
-    $tokens.Add_Click({Start-Process 'https://huggingface.co/settings/tokens'})
-    $null = Add-Field $form Label 'Hugging Face read token' 24 158 500 25
-    $inputBox = Add-Field $form TextBox '' 24 184 508 30
-    $inputBox.UseSystemPasswordChar = $true
-    $null = Add-Field $form Label 'This token stays in the local worker .env file. Android gets a separate token. Only clone voices you have permission to use.' 24 226 508 56
-    $go = Add-Field $form Button 'Save and prepare models' 304 293 228 38
-    $go.DialogResult = 'OK'
-    $later = Add-Field $form Button 'Set up later' 24 293 150 38
-    $later.DialogResult = 'Cancel'
-    $form.AcceptButton = $go
-    $form.CancelButton = $later
-    try {
-        while ($form.ShowDialog() -eq 'OK') {
-            if ($inputBox.Text.Trim() -match '^hf_[a-zA-Z0-9]+$') {
-                $env:RSV_NEW_TOKEN = $inputBox.Text.Trim()
-                try { Invoke-Checked $python @('bootstrap.py','configure') }
-                finally { Remove-Item Env:RSV_NEW_TOKEN -ErrorAction SilentlyContinue }
-                return $true
-            }
-            [Windows.Forms.MessageBox]::Show('Paste a valid Hugging Face read token beginning with hf_.') | Out-Null
-        }
-        return $false
-    } finally { $form.Dispose() }
-}
-
-function Show-Connection($BaseUrl, $ApiToken, $ModelsReady) {
+function Show-Connection($BaseUrl, $ApiToken) {
     $form = New-Panel 'Ghostline v2 | Android connection' 404
     $heading = Add-Field $form Label 'Worker online' 23 20 510 42
     $heading.Font = New-Object Drawing.Font('Segoe UI Semibold',17)
@@ -207,9 +174,6 @@ function Show-Connection($BaseUrl, $ApiToken, $ModelsReady) {
     $show = Add-Field $form CheckBox 'Show token' 24 249 220 30
     $show.Add_CheckedChanged({$tokenBox.UseSystemPasswordChar = !$show.Checked})
     $message = 'Keep the worker console open. Press Ctrl+C there to stop. Use the desktop shortcut to start again or see these details.'
-    if (!$ModelsReady) {
-        $message = 'Voice models still need setup. Use Configure models in the Start menu before processing a video. Restart the worker after changing the token.'
-    }
     $null = Add-Field $form Label $message 24 292 508 58
     $close = Add-Field $form Button 'Done' 420 354 114 34
     $close.DialogResult = 'OK'
@@ -272,7 +236,7 @@ function Start-Rsv {
     $env:PYANNOTE_METRICS_ENABLED = '0'
     $env:HF_HUB_DISABLE_TELEMETRY = '1'
     $Host.UI.RawUI.WindowTitle = 'Ghostline v2 | Setup and connection'
-    $marker = Join-Path $tools 'models.ready'
+    $marker = Join-Path $tools 'rvc-models.ready'
     if ($Install) { Start-Transcript -Path (Join-Path $PSScriptRoot 'setup.log') -Force | Out-Null }
     if ($Install -or !(Test-Path $python) -or !(Test-Path $settings)) {
         Install-Dependencies
@@ -281,29 +245,15 @@ function Start-Rsv {
     Write-Host '[4/5] Connecting to the private Tailscale network...' -ForegroundColor Cyan
     $address = Connect-Tailnet
     $url = "http://${address}:8000"
-    $ready = (Test-Path $marker) -and (Get-Setting 'HF_TOKEN')
-    $running = Test-WorkerHealth $url
-    if ($Configure -and $running) {
-        throw 'Press Ctrl+C in the worker console before changing the model token.'
-    }
-    if (!$running -and ($Configure -or !$ready)) {
-        if (Show-ModelSetup) {
-            $ready = $false
-            Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
-            & $python bootstrap.py models
-            if ($LASTEXITCODE -eq 0) {
-                Set-Content -Path $marker -Value 'ready'
-                $ready = $true
-            } else {
-                [Windows.Forms.MessageBox]::Show('Model preparation failed. Check the Community-1 model agreement, token permissions and network access. Use Configure models to retry after stopping the worker.') | Out-Null
-            }
-        }
+    if ($Configure -or !(Test-Path $marker)) {
+        Invoke-Checked $python @('bootstrap.py','models')
+        Set-Content -Path $marker -Value 'ready'
     }
     Write-Host '[5/5] Starting the worker and checking its connection...' -ForegroundColor Cyan
     $api = Get-Setting 'API_TOKEN'
     if (!$api) { throw 'Missing API token. Use Repair setup.' }
     Start-PrivateWorker $address
-    Show-Connection $url $api $ready
+    Show-Connection $url $api
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

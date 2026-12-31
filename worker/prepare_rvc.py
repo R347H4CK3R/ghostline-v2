@@ -2,6 +2,7 @@
 import hashlib
 import shutil
 import tempfile
+import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -37,7 +38,21 @@ def fetch(url, dest, expected):
         part.replace(dest)
 
 
+def prepare_speakers():
+    url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    temp = BASE / "speakers.tar.bz2"
+    fetch(url + "speaker-segmentation-models/sherpa-onnx-reverb-diarization-v1.tar.bz2",
+          temp, "615761e980be1688da0ef81618c056134d63aa55ea0a5f1494c47393b9398eab")
+    with tarfile.open(temp) as archive:
+        for member in ["model.onnx", "LICENSE"]:
+            stream = archive.extractfile("sherpa-onnx-reverb-diarization-v1/" + member)
+            (BASE / ("reverb-" + member)).write_bytes(stream.read())
+    fetch(url + "speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+          BASE / "campplus.onnx", "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5")
+
+
 def prepare():
+    prepare_speakers()
     archive = BASE / "engine.zip"
     fetch(f"https://codeload.github.com/IAHispano/Applio/zip/{REVISION}", archive,
           "efd642afad36644d74c72964cef62f1c5acc6eb4aa8b24edee98871b769a0d77")

@@ -19,13 +19,11 @@ class SetupTests(TestCase):
                 settings = dotenv_values(config)
                 self.assertEqual(settings["DEVICE"], "auto")
                 self.assertRegex(settings["API_TOKEN"], r"^[a-zA-Z0-9_-]{32}$")
-                os.environ["RSV_NEW_TOKEN"] = "hf_test"
-                bootstrap.configure()
-                del os.environ["RSV_NEW_TOKEN"]
+                bootstrap.set_key(config, "RVC_EPOCHS", "42", quote_mode="never")
                 bootstrap.configure()
                 saved = dotenv_values(config)
                 self.assertEqual(saved["API_TOKEN"], settings["API_TOKEN"])
-                self.assertEqual(saved["HF_TOKEN"], "hf_test")
+                self.assertEqual(saved["RVC_EPOCHS"], "42")
 
     def test_bind_address(self):
         for address in ["0.0.0.0", "127.0.0.1", "192.168.0.1", "100.128.1.1", "100.63.1.1"]:

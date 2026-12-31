@@ -18,8 +18,6 @@ def configure():
     settings = dotenv_values(CONFIG)
     if not settings.get("API_TOKEN"):
         set_key(CONFIG, "API_TOKEN", secrets.token_urlsafe(24), quote_mode="never")
-    if token := os.environ.get("RSV_NEW_TOKEN"):
-        set_key(CONFIG, "HF_TOKEN", token, quote_mode="never")
 
 
 def preflight():
@@ -28,23 +26,18 @@ def preflight():
     import cv2
     import torch
     import torchaudio
-    import torchcodec
+    import sherpa_onnx
     import yt_dlp
     import demucs
-    from pyannote.audio import Pipeline
     import main
     print("Worker dependencies loaded. Torch", torch.__version__)
 
 
 def models():
     load_dotenv(CONFIG, override=True)
-    if os.environ.get("SINGLE_SPEAKER") != "1":
-        from pyannote.audio import Pipeline
-        print("Preparing speaker identification...", flush=True)
-        model = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1",
-                                         token=os.environ["HF_TOKEN"])
-        if model is None:
-            raise RuntimeError("Speaker model access denied")
+    from prepare_rvc import prepare_speakers
+    print("Preparing local speaker detection...", flush=True)
+    prepare_speakers()
     print("Preparing vocal separation...", flush=True)
     from demucs.pretrained import get_model
     get_model("htdemucs")
