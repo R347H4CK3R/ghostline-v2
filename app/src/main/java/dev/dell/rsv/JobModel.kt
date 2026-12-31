@@ -30,7 +30,7 @@ data class Screen(
     val lines: List<String> = emptyList(), val failure: String? = null,
     val voices: List<Voice> = emptyList(), val playing: String? = null,
     val reviewing: String? = null,
-    val hash: String? = null, val saving: Int? = null, val notice: String? = null
+    val finished: Boolean = false, val saving: Int? = null, val notice: String? = null
 ) {
     val validBase get() = base.trim().toHttpUrlOrNull()?.let {
         it.username.isEmpty() && it.password.isEmpty() && it.encodedPath == "/" &&
@@ -92,26 +92,33 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
                 val keys = data.getJSONArray("speakers")
                 val voices = List(keys.length()) { Voice(keys.getString(it), "Voice ${it + 1}") }
                 state.update { it.copy(stage = "Review voices", voices = voices) }
-                "Listen and verify each voice before saving."
+                "Listen and verify each voice before training."
             }
             "reviewed" -> {
                 val key = data.getString("speaker")
                 val name = data.getString("name")
-                val result = if (data.getBoolean("verified")) "Saved" else "Skipped"
+                val result = if (data.getBoolean("verified")) "Verified" else "Skipped"
                 state.update { s -> s.copy(voices = s.voices.map {
                     if (it.key == key) it.copy(name = name.ifBlank { it.name }, result = result,
                         savedId = data.optString("voice_id"), hash = data.optString("sha256").ifBlank { null }) else it
                 }) }
                 "$key · $result $name ${data.optString("voice_id")}"
             }
+            "trained" -> {
+                val key = data.getString("speaker")
+                state.update { s -> s.copy(voices = s.voices.map {
+                    if (it.key == key) it.copy(result = "Trained", savedId = data.getString("voice_id"),
+                        hash = data.getString("sha256")) else it
+                }) }
+                "RVC package ready · ${data.getString("name")} · ${data.getLong("size_bytes")} bytes"
+            }
             "done" -> {
                 check(data.getString("status") == "completed")
-                state.update { it.copy(hash = data.getString("sha256"), stage = "Completed", percent = 100) }
-                val speakers = data.optJSONArray("speakers")?.join(", ") ?: ""
-                "${data.getString("rsv_filename")} · ${data.getLong("size_bytes")} bytes\nJob $id\nSpeakers $speakers"
+                state.update { it.copy(finished = true, stage = "Completed", percent = 100) }
+                "Training complete · ${data.getJSONArray("packages").length()} RVC packages"
             }
             "error" -> data.getString("message").also { msg ->
-                state.update { it.copy(failure = msg, stage = "Failed") }
+                state.update { it.copy(failure = msg, stage = "Failed", finished = true) }
             }
             else -> "[${data.optString("level")}] ${data.getString("message")}"
         }
@@ -193,14 +200,13 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
     var pendingDownload: Voice? = null
 
     fun download() {
-        val voice = pendingDownload
+        val voice = pendingDownload ?: return
         pendingDownload = null
-        if (state.value.saving != null || state.value.stage != "Completed") return
-        val hash = if (voice == null) state.value.hash ?: return else voice.hash ?: return
+        if (state.value.saving != null || !state.value.finished) return
         state.update { it.copy(saving = 0) }
         task = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val name = worker.download(app, id, hash, voice) { n -> state.update { it.copy(saving = n) } }
+                val name = worker.download(app, voice) { n -> state.update { it.copy(saving = n) } }
                 notice("Saved to Downloads/$name")
             } catch (e: Exception) {
                 ensureActive()
@@ -221,7 +227,7 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
             task?.cancel()
             if (id.isNotEmpty()) worker.current?.cancel()
             task?.join()
-            val warning = if (id.isNotEmpty() && s.hash == null) {
+            val warning = if (id.isNotEmpty() && !s.finished) {
                 withContext(Dispatchers.IO) {
                     runCatching { worker.delete(id) }.exceptionOrNull()?.let { "Cleanup failed · ${it.message}" }
                 }

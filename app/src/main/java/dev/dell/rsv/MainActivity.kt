@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
 private fun Connection(s: Screen, model: JobModel) {
     val clipboard = checkNotNull(LocalContext.current.getSystemService(ClipboardManager::class.java))
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("RSV Voice Cloner", style = MaterialTheme.typography.headlineLarge)
+        Text("RVC Voice Trainer", style = MaterialTheme.typography.headlineLarge)
         Text("Worker connection", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(s.base, { model.connection(it, s.token) }, Modifier.fillMaxWidth(),
             enabled = s.loaded, label = { Text("Worker base URL") }, singleLine = true,
@@ -90,7 +90,7 @@ private fun Connection(s: Screen, model: JobModel) {
 }
 
 @Composable
-private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice?) -> Unit) {
+private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice) -> Unit) {
     BackHandler { model.back() }
     val clipboard = checkNotNull(LocalContext.current.getSystemService(ClipboardManager::class.java))
     val scroll = rememberLazyListState()
@@ -99,16 +99,16 @@ private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice?) -> Uni
         if (reviewing) {
             val next = s.voices.indexOfFirst { it.result == null }
             if (next >= 0) scroll.scrollToItem(next)
-        } else if (s.lines.isNotEmpty() && !scroll.isScrollInProgress) scroll.scrollToItem(s.lines.lastIndex + if (s.hash == null) 0 else s.voices.count { it.hash != null })
+        } else if (s.lines.isNotEmpty() && !scroll.isScrollInProgress) scroll.scrollToItem(s.lines.lastIndex + if (!s.finished) 0 else s.voices.count { it.hash != null })
     }
     Text("Verbose status", style = MaterialTheme.typography.headlineMedium)
     Text("${s.stage}  ·  ${s.percent}%", Modifier.padding(vertical = 12.dp))
     LinearProgressIndicator(progress = { s.percent / 100f }, modifier = Modifier.fillMaxWidth())
     s.failure?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton({ clipboard.setPrimaryClip(ClipData.newPlainText("RSV logs", s.lines.joinToString("\n"))) }) { Text("Copy Logs") }
+        TextButton({ clipboard.setPrimaryClip(ClipData.newPlainText("RVC logs", s.lines.joinToString("\n"))) }) { Text("Copy Logs") }
         TextButton(model::clear) { Text("Clear") }
-        TextButton(model::back) { Text(if (s.failure != null || s.hash != null) "Back" else "Cancel") }
+        TextButton(model::back) { Text(if (s.failure != null || s.finished) "Back" else "Cancel") }
     }
     LazyColumn(Modifier.weight(1f).fillMaxWidth().background(Color(0xFF0C1C1B), RoundedCornerShape(14.dp)),
         state = scroll, contentPadding = PaddingValues(12.dp)) {
@@ -131,7 +131,7 @@ private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice?) -> Uni
                             }
                             Button({ model.review(voice, true) }, Modifier.fillMaxWidth(),
                                 enabled = idle && voice.name.isNotBlank()) {
-                                Text(if (s.reviewing == voice.key) "Saving…" else "Verify & Save")
+                                Text(if (s.reviewing == voice.key) "Confirming…" else "Verify for training")
                             }
                         } else Text(voice.name)
                     }
@@ -142,18 +142,16 @@ private fun ColumnScope.Status(s: Screen, model: JobModel, save: (Voice?) -> Uni
             Text(line, color = Color(0xFFBDEADB), fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp, lineHeight = 17.sp)
         }
-        if (s.hash != null) {
+        if (s.finished) {
             items(s.voices.filter { it.hash != null }) { voice ->
-                FilledTonalButton({ save(voice) }, Modifier.fillMaxWidth(), enabled = s.saving == null) {
-                    Text("Download ${voice.name}.rsv")
+                FilledTonalButton({ save(voice) }, Modifier.fillMaxWidth().padding(top = 6.dp), enabled = s.saving == null) {
+                    Text("Download ${voice.name} · RVC ZIP")
                 }
             }
         }
     }
-    if (s.hash != null && s.stage != "Closing") {
-        Spacer(Modifier.height(14.dp))
-        Button({ save(null) }, Modifier.fillMaxWidth().height(52.dp), enabled = s.saving == null) {
-            Text(s.saving?.let { "Downloading $it%" } ?: "Download .rsv · All verified")
-        }
+    s.saving?.let { percent ->
+        Text("Downloading RVC ZIP · $percent%", Modifier.padding(top = 10.dp))
+        LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
     }
 }

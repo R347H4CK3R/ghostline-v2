@@ -121,13 +121,12 @@ class Worker(private val base: String, private val token: String) {
         }
     }
 
-    fun download(context: Context, id: String, hash: String, voice: Voice?, progress: (Int) -> Unit): String {
-        val label = voice?.name?.replace(Regex("[^\\p{L}\\p{N} _-]"), "_") ?: "RSV-$id"
-        val name = "$label-${System.currentTimeMillis()}.rsv"
-        val builder = if (voice == null) request("/$id/rsv") else {
-            require(voice.savedId.matches(Regex("[a-f0-9]{32}")))
-            request("").url("$base/voices/${voice.savedId}/rsv")
-        }
+    fun download(context: Context, voice: Voice, progress: (Int) -> Unit): String {
+        val hash = requireNotNull(voice.hash)
+        val label = voice.name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_")
+        val name = "RVC-$label-${System.currentTimeMillis()}.zip"
+        require(voice.savedId.matches(Regex("[a-f0-9]{32}")))
+        val builder = request("").url("$base/voices/${voice.savedId}/rvc")
         execute(builder).use { response ->
             val body = response.body!!
             val length = body.contentLength()
@@ -152,7 +151,7 @@ class Worker(private val base: String, private val token: String) {
                 val resolver = context.contentResolver
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
                     put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }

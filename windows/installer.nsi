@@ -1,20 +1,20 @@
 Unicode true
 !include "x64.nsh"
 !include "WinVer.nsh"
-!define NAME "RSV Voice Worker"
-!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RSVVoiceWorker"
+!define NAME "Ghostline v2"
+!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GhostlineV2"
 Name "${NAME}"
-OutFile "RSV-Dell-Setup.exe"
-InstallDir "$LOCALAPPDATA\RSVVoice"
+OutFile "Ghostline-v2-Setup.exe"
+InstallDir "$LOCALAPPDATA\GhostlineV2"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 AutoCloseWindow true
 ShowInstDetails show
-VIProductVersion "1.1.0.0"
+VIProductVersion "2.0.0.0"
 VIAddVersionKey "ProductName" "${NAME}"
-VIAddVersionKey "FileDescription" "RSV Voice Worker online setup"
-VIAddVersionKey "FileVersion" "1.1.0"
-VIAddVersionKey "LegalCopyright" "RSV Voice Worker"
+VIAddVersionKey "FileDescription" "Ghostline v2 online setup"
+VIAddVersionKey "FileVersion" "2.0.0"
+VIAddVersionKey "LegalCopyright" "Ghostline v2"
 Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
@@ -34,6 +34,8 @@ Section "Worker"
   SetOutPath "$INSTDIR\worker"
   File "../worker/main.py"
   File "../worker/requirements.txt"
+  File "../worker/rvc-requirements.txt"
+  File "../worker/prepare_rvc.py"
   File "../worker/.env.example"
   File "bootstrap.py"
   SetOutPath "$INSTDIR"
@@ -41,7 +43,7 @@ Section "Worker"
   File "../README.md"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "${NAME}"
-  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "1.1.0"
+  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "2.0.0"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
@@ -73,6 +75,10 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\worker\__pycache__"
   Delete "$INSTDIR\worker\.env"
   Delete "$INSTDIR\worker\.env.example"
+  RMDir /r "$INSTDIR\worker\.trainer"
+  RMDir /r "$INSTDIR\worker\.applio"
+  Delete "$INSTDIR\worker\prepare_rvc.py"
+  Delete "$INSTDIR\worker\rvc-requirements.txt"
   Delete "$INSTDIR\worker\bootstrap.py"
   Delete "$INSTDIR\worker\main.py"
   Delete "$INSTDIR\worker\requirements.txt"

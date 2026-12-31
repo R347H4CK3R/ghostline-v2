@@ -15,7 +15,6 @@ CONFIG = ROOT / ".env"
 def configure():
     if not CONFIG.exists():
         CONFIG.write_bytes((ROOT / ".env.example").read_bytes())
-        set_key(CONFIG, "DEVICE", "cpu", quote_mode="never")
     settings = dotenv_values(CONFIG)
     if not settings.get("API_TOKEN"):
         set_key(CONFIG, "API_TOKEN", secrets.token_urlsafe(24), quote_mode="never")
@@ -32,7 +31,6 @@ def preflight():
     import torchcodec
     import yt_dlp
     import demucs
-    from pocket_tts import TTSModel
     from pyannote.audio import Pipeline
     import main
     print("Worker dependencies loaded. Torch", torch.__version__)
@@ -40,9 +38,6 @@ def preflight():
 
 def models():
     load_dotenv(CONFIG, override=True)
-    from pipeline.voice import load
-    print("Preparing the Pocket TTS voice encoder...", flush=True)
-    load()
     if os.environ.get("SINGLE_SPEAKER") != "1":
         from pyannote.audio import Pipeline
         print("Preparing speaker identification...", flush=True)
@@ -61,8 +56,9 @@ def serve(address):
     load_dotenv(CONFIG, override=True)
     if not os.getenv("API_TOKEN"):
         raise ValueError("Missing Android API token")
+    os.environ["RVC_PYTHON"] = str(ROOT / ".trainer/Scripts/python.exe")
     import uvicorn
-    print("RSV Voice Worker | Leave this window open. Press Ctrl+C to stop.", flush=True)
+    print("Ghostline v2 | Leave this window open. Press Ctrl+C to stop.", flush=True)
     uvicorn.run("main:app", host=address, port=8000, workers=1)
 
 

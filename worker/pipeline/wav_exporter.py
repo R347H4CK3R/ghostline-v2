@@ -2,7 +2,13 @@ import os
 from pathlib import Path
 
 from .ingest import ffmpeg
-from .rsv_compiler import CharacterStem
+from dataclasses import dataclass
+
+
+@dataclass
+class CharacterStem:
+    name: str
+    path: Path
 
 
 def export(audio, groups):
@@ -19,7 +25,8 @@ def export(audio, groups):
                            "stop_periods=-1:stop_duration=0.25:stop_threshold=-50dB")
         filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
         Path("filters.txt").write_text(",".join(filters))
-        path = Path("stems") / (name + ".wav")
+        path = Path("stems") / name / "speech.wav"
+        path.parent.mkdir()
         channels = os.getenv("OUTPUT_CHANNELS", "1")
         if channels not in ("1", "2"):
             raise ValueError("OUTPUT_CHANNELS must be 1 or 2")

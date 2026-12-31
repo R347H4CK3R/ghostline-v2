@@ -17,7 +17,7 @@ class SetupTests(TestCase):
             with patch.object(bootstrap, "CONFIG", config), patch.object(bootstrap, "ROOT", config.parent):
                 bootstrap.configure()
                 settings = dotenv_values(config)
-                self.assertEqual(settings["DEVICE"], "cpu")
+                self.assertEqual(settings["DEVICE"], "auto")
                 self.assertRegex(settings["API_TOKEN"], r"^[a-zA-Z0-9_-]{32}$")
                 os.environ["RSV_NEW_TOKEN"] = "hf_test"
                 bootstrap.configure()

@@ -3,11 +3,10 @@ import sys
 from pathlib import Path
 
 from .diarization import group
-from .ingest import ingest
-from .rsv_compiler import compile_rsv, verify_rsv
+from .ingest import ingest, ffmpeg
 from .separation import separate
 from .wav_exporter import export
-from .voice import profiles
+import wave
 
 
 def stage(percent, label):
@@ -16,7 +15,7 @@ def stage(percent, label):
 
 def main(url):
     stage(5, "Ingest")
-    metadata = ingest(url)
+    ingest(url)
     device = os.getenv("DEVICE", "auto")
     if device == "auto":
         try:
@@ -26,20 +25,25 @@ def main(url):
             device = "cpu"
     if device not in {"cpu", "cuda"}:
         raise ValueError("Invalid DEVICE")
-    stage(30, "Vocal separation")
+    stage(12, "Vocal separation")
     audio = separate(device)
-    stage(55, "Speaker identification")
+    stage(22, "Speaker identification")
     groups = group(audio, device)
-    stage(75, "Exporting stems")
+    stage(30, "Preparing speaker samples")
+    os.environ.update(TRIM_SILENCE="1", OUTPUT_CHANNELS="1", OUTPUT_SAMPLE_RATE="40000")
     stems = export(audio, groups)
-    stage(84, "Cloning voices")
-    stems = profiles(stems)
-    stage(90, "Compiling RSV")
-    path = compile_rsv(stems, Path("export/candidates.rsv"), {
-        "job_id": Path.cwd().name, "source_url": url, "source_metadata": metadata})
-    stage(95, "Verifying RSV")
-    if not verify_rsv(path):
-        raise ValueError("RSV verification failed")
+    Path("previews").mkdir()
+    for stem in stems:
+        with wave.open(str(stem.path), "rb") as stream:
+            duration = stream.getnframes() / stream.getframerate()
+        if duration < 1:
+            print(stem.name, "has less than a second of speech, omitting it")
+            continue
+        print(stem.name, round(duration, 1), "seconds of audio")
+        if duration < 300:
+            print("Short sample. Several minutes of clean speech are recommended for RVC.")
+        ffmpeg("-i", stem.path, "-t", "10", "-ar", "24000", "-ac", "1",
+               "-f", "s16le", Path("previews") / (stem.name + ".pcm"))
 
 
 if __name__ == "__main__":

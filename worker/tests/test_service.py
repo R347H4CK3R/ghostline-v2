@@ -12,7 +12,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import main
-from pipeline.rsv_compiler import verify_rsv
+
 
 # Exercise the real child process and ffmpeg without network access or model downloads.
 SYNTHETIC = """
@@ -25,14 +25,6 @@ import pipeline.__main__ as pipeline_main
 pipeline_main.group = lambda *args: {"voice_1": None, "voice_2": None}
 os.environ.pop('HF_TOKEN', None)
 os.environ['SINGLE_SPEAKER'] = '1'
-from types import SimpleNamespace
-class FakeModel:
-    def get_state_for_audio_prompt(self, path):
-        assert path.read_bytes()[:4] == b'RIFF'
-        return b'test-profile'
-sys.modules['pocket_tts'] = SimpleNamespace(export_model_state=lambda state, path: Path(path).write_bytes(state))
-import pipeline.voice
-pipeline.voice.load = FakeModel
 os.environ['DEVICE'] = 'cpu'
 original = ingest.run
 def local(*args):
@@ -52,7 +44,18 @@ class ServiceTest(unittest.TestCase):
     def test_job(self):
         launch = asyncio.create_subprocess_exec
 
-        async def fake(executable, flag, module_flag, module, url, **kwargs):
+        async def fake(executable, flag, module_flag, module, url, *args, **kwargs):
+            if module_flag.endswith("train_rvc.py"):
+                self.assertEqual(module, "voice_1")
+                self.assertEqual(args, ("My guest",))
+                self.assertTrue((Path(kwargs["cwd"]) / "stems/voice_1/speech.wav").exists())
+                self.assertFalse((Path(kwargs["cwd"]) / "stems/voice_2").exists())
+                with zipfile.ZipFile(url, "w") as archive:
+                    archive.writestr("guest.pth", b"mock weights")
+                    archive.writestr("guest.index", b"mock index")
+                    archive.comment = json.dumps(dict(name=args[0])).encode()
+                import sys
+                return await launch(sys.executable, "-c", "print('mock training')", **kwargs)
             return await launch(executable, flag, "-c", SYNTHETIC, url, **kwargs)
 
         with (tempfile.TemporaryDirectory() as tmp,
@@ -71,7 +74,7 @@ class ServiceTest(unittest.TestCase):
             while main.jobs[job].status == "running" and time.monotonic() < deadline:
                 time.sleep(.025)
             self.assertEqual(main.jobs[job].status, "review", main.jobs[job].events[-5:])
-            self.assertEqual(client.get(path + "/rsv").status_code, 409)
+            self.assertEqual(client.get(path).json()["packages"], [])
             self.assertEqual(client.get("/voices").json(), [])
             url = path + "/voices/voice_1"
             self.assertGreater(len(client.get(url + "/preview").content), 48000)
@@ -80,8 +83,8 @@ class ServiceTest(unittest.TestCase):
             saved = client.post(url + "/review", json=choice).json()
             self.assertEqual(saved["name"], "My guest")
             self.assertEqual(client.post(url + "/review", json=choice).json(), saved)
-            self.assertEqual(len(client.get("/voices").json()), 1)
-            self.assertEqual(client.get(path + "/rsv").status_code, 409)
+            self.assertEqual(client.get("/voices").json(), [])
+            self.assertEqual(client.get(path).json()["packages"], [])
             self.assertEqual(client.post(path + "/voices/voice_2/review",
                                          json={"verified": False}).status_code, 200)
             events = client.get(path + "/events")
@@ -93,42 +96,22 @@ class ServiceTest(unittest.TestCase):
             replay = client.get(path + "/events", headers={"Last-Event-ID": str(len(frames)-1)})
             self.assertEqual(replay.text.strip(), frames[-1])
             done = json.loads(frames[-1].split("data: ")[1])
-            self.assertTrue(client.get(path).json()["rsv_ready"])
-            self.assertEqual(done["speakers"], ["voice_1"])
-            speech = {"speaker": "voice_1", "text": "Testing a new sentence."}
-            self.assertEqual(client.post(path + "/speak", json=dict(speech, speaker="../")).status_code, 404)
-            from pipeline.rsv_compiler import read_profile
-            def render(output, speaker, text):
-                self.assertEqual(read_profile(output, speaker), b"test-profile")
-                self.assertEqual(text, speech["text"])
-                return b"RIFF"
-            with patch.object(main, "speak", render):
-                spoken = client.post(path + "/speak", json=speech)
-                self.assertEqual(spoken.headers["content-type"], "audio/wav")
-                self.assertEqual(spoken.content, b"RIFF")
-            data = client.get(path + "/rsv").content
-            self.assertEqual(hashlib.sha256(data).hexdigest(), done["sha256"])
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                entries = json.loads(archive.read("manifest.json"))["characters"]
-                self.assertEqual([e["display_name"] for e in entries], ["My guest"])
-                self.assertFalse(any("voice_2" in n for n in archive.namelist()))
+            self.assertEqual(done["packages"], client.get(path).json()["packages"])
+            self.assertEqual(len(done["packages"]), 1)
+            package = done["packages"][0]
+            self.assertEqual(package["name"], "My guest")
             folder = Path(tmp) / job
-            self.assertEqual(list(folder.iterdir()), [folder / "export"])
-            self.assertTrue(verify_rsv(folder / "export/output.rsv"))
             self.assertEqual(client.delete(path).status_code, 200)
             self.assertFalse(folder.exists())
-            permanent = "/voices/" + saved["voice_id"]
-            individual = client.get(permanent + "/rsv").content
-            self.assertEqual(saved["sha256"], hashlib.sha256(individual).hexdigest())
-            with zipfile.ZipFile(io.BytesIO(individual)) as archive:
-                self.assertEqual(json.loads(archive.read("manifest.json"))["characters"], entries)
-                self.assertEqual(archive.read("profiles/voice_1.safetensors"), b"test-profile")
-                self.assertFalse(any("voice_2" in n for n in archive.namelist()))
-            with patch.object(main, "speak", render):
-                self.assertEqual(client.post(permanent + "/speak", json={"text": speech["text"]}).content, b"RIFF")
+            self.assertEqual(client.get("/voices").json()[0]["name"], "My guest")
+            permanent = "/voices/" + package["voice_id"] + "/rvc"
+            data = client.get(permanent).content
+            self.assertEqual(hashlib.sha256(data).hexdigest(), package["sha256"])
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(sorted(archive.namelist()), ["guest.index", "guest.pth"])
             client.headers.pop("Authorization")
             self.assertEqual(client.get("/voices").status_code, 401)
-            self.assertEqual(client.get(permanent + "/rsv").status_code, 401)
+            self.assertEqual(client.get(permanent).status_code, 401)
 
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):

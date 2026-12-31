@@ -9,7 +9,7 @@ $uv = Join-Path $tools 'uv\uv.exe'
 $ffmpeg = Join-Path $tools 'ffmpeg\ffmpeg-7.1.1-full_build-shared\bin'
 $deno = Join-Path $tools 'deno'
 $settings = Join-Path $worker '.env'
-$ruleName = 'RSV-Voice-Tailscale-8000'
+$ruleName = 'Ghostline-v2-Tailscale-8000'
 $tail = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
 function Invoke-Checked([string]$Program, [string[]]$Arguments) {
@@ -70,7 +70,7 @@ function Install-Dependencies([switch]$LocalOnly) {
     } finally {
         Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Write-Host '[3/5] Installing Python 3.12 and the CPU voice stack. Large downloads may take several minutes.' -ForegroundColor Cyan
+    Write-Host '[3/5] Installing Python 3.12 and the voice stack. Large downloads may take several minutes.' -ForegroundColor Cyan
     $env:UV_PYTHON_INSTALL_DIR = Join-Path $tools 'python'
     $env:UV_HTTP_TIMEOUT = '180'
     if (!(Test-Path $python)) {
@@ -79,6 +79,20 @@ function Install-Dependencies([switch]$LocalOnly) {
     Invoke-Checked $python @('-m','pip','install','--timeout','180','--index-url','https://download.pytorch.org/whl/cpu','torch==2.8.0','torchaudio==2.8.0')
     Invoke-Checked $python @('-m','pip','install','--timeout','180','-r','requirements.txt','demucs==4.0.1')
     Invoke-Checked $python @('-m','pip','check')
+    $trainer = Join-Path $worker '.trainer\Scripts\python.exe'
+    if (!(Test-Path $trainer)) {
+        Invoke-Checked $uv @('venv','--managed-python','--python','3.12','--seed','.trainer')
+    }
+    $channel = 'cpu'
+    if (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue) {
+        $driver = (& nvidia-smi.exe --query-gpu=driver_version --format=csv,noheader | Select-Object -First 1)
+        if ($driver -and [int]($driver.Split('.')[0]) -ge 572) { $channel = 'cu128' }
+    }
+    Write-Host "Installing the RVC trainer ($channel)..."
+    Invoke-Checked $trainer @('-m','pip','install','--timeout','180','--index-url',"https://download.pytorch.org/whl/$channel",'torch==2.11.0','torchaudio==2.11.0')
+    Invoke-Checked $trainer @('-m','pip','install','--timeout','180','-r','rvc-requirements.txt')
+    Invoke-Checked $trainer @('-m','pip','check')
+    Invoke-Checked $trainer @('prepare_rvc.py')
     Invoke-Checked $python @('bootstrap.py','preflight')
     Invoke-Checked $python @('bootstrap.py','configure')
 }
@@ -113,7 +127,7 @@ function Connect-Tailnet {
     if (!(Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
         Write-Host 'Allow the Windows prompt to enable port 8000 on Tailscale only.'
         # Only the validated numeric IP is interpolated into this elevated command.
-        $command = "New-NetFirewallRule -Name '$ruleName' -DisplayName 'RSV Voice Worker (Tailscale)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -RemoteAddress 100.64.0.0/10 -InterfaceAlias (Get-NetIPAddress -IPAddress '$address').InterfaceAlias -ErrorAction Stop"
+        $command = "New-NetFirewallRule -Name '$ruleName' -DisplayName 'Ghostline v2 (Tailscale)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -RemoteAddress 100.64.0.0/10 -InterfaceAlias (Get-NetIPAddress -IPAddress '$address').InterfaceAlias -ErrorAction Stop"
         $admin = Start-Process "$PSHOME\powershell.exe" -ArgumentList ('-NoProfile -NonInteractive -Command "' + $command + '"') -Verb RunAs -Wait -PassThru
         if ($admin.ExitCode -ne 0) { throw 'Windows could not configure the Tailscale firewall rule.' }
     }
@@ -141,15 +155,13 @@ function Add-Field($Panel, $Kind, $Text, $X, $Y, $Width, $Height) {
 }
 
 function Show-ModelSetup {
-    $form = New-Panel 'RSV | Voice model access' 352
-    $heading = Add-Field $form Label 'Authorize the two voice models' 22 18 520 36
+    $form = New-Panel 'Ghostline v2 | Voice model access' 352
+    $heading = Add-Field $form Label 'Authorize speaker recognition' 22 18 520 36
     $heading.Font = New-Object Drawing.Font('Segoe UI Semibold',15)
-    $null = Add-Field $form Label 'Sign in to Hugging Face, accept both model agreements and create a read token with access to the gated models.' 24 65 510 48
-    $pocket = Add-Field $form LinkLabel '1. Pocket TTS' 24 118 145 30
-    $pocket.Add_Click({Start-Process 'https://huggingface.co/kyutai/pocket-tts'})
-    $pyannote = Add-Field $form LinkLabel '2. Community-1' 182 118 160 30
+    $null = Add-Field $form Label 'Sign in to Hugging Face, accept the model agreement and create a read token with access to Community-1.' 24 65 510 48
+    $pyannote = Add-Field $form LinkLabel '1. Community-1' 24 118 220 30
     $pyannote.Add_Click({Start-Process 'https://huggingface.co/pyannote/speaker-diarization-community-1'})
-    $tokens = Add-Field $form LinkLabel '3. Create token' 360 118 156 30
+    $tokens = Add-Field $form LinkLabel '2. Create token' 280 118 225 30
     $tokens.Add_Click({Start-Process 'https://huggingface.co/settings/tokens'})
     $null = Add-Field $form Label 'Hugging Face read token' 24 158 500 25
     $inputBox = Add-Field $form TextBox '' 24 184 508 30
@@ -176,11 +188,11 @@ function Show-ModelSetup {
 }
 
 function Show-Connection($BaseUrl, $ApiToken, $ModelsReady) {
-    $form = New-Panel 'RSV | Android connection' 404
+    $form = New-Panel 'Ghostline v2 | Android connection' 404
     $heading = Add-Field $form Label 'Worker online' 23 20 510 42
     $heading.Font = New-Object Drawing.Font('Segoe UI Semibold',17)
     $heading.ForeColor = [Drawing.Color]::FromArgb(0,105,83)
-    $null = Add-Field $form Label 'Connect Android to the same tailnet. Enter these values in RSV.' 24 68 520 38
+    $null = Add-Field $form Label 'Connect Android to the same tailnet. Enter these values in RVC Trainer.' 24 68 520 38
     $null = Add-Field $form Label 'Worker base URL' 24 112 500 24
     $urlBox = Add-Field $form TextBox $BaseUrl 24 139 396 30
     $urlBox.ReadOnly = $true
@@ -245,7 +257,7 @@ function Start-PrivateWorker($Address) {
 
 function Start-Rsv {
     if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
-        throw 'RSV setup requires x64 Windows and 64-bit Windows PowerShell.'
+        throw 'Ghostline v2 setup requires x64 Windows and 64-bit Windows PowerShell.'
     }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -254,15 +266,18 @@ function Start-Rsv {
     $ProgressPreference = 'SilentlyContinue'
     Set-Location -LiteralPath $worker
     $env:PATH = "$ffmpeg;$deno;$env:PATH"
+    $env:PIP_NO_CACHE_DIR = '1'
     $env:PYTHONUTF8 = '1'
     $env:PYTHONNOUSERSITE = '1'
     $env:PYANNOTE_METRICS_ENABLED = '0'
     $env:HF_HUB_DISABLE_TELEMETRY = '1'
-    $Host.UI.RawUI.WindowTitle = 'RSV Voice Worker | Setup and connection'
+    $Host.UI.RawUI.WindowTitle = 'Ghostline v2 | Setup and connection'
     $marker = Join-Path $tools 'models.ready'
+    if ($Install) { Start-Transcript -Path (Join-Path $PSScriptRoot 'setup.log') -Force | Out-Null }
     if ($Install -or !(Test-Path $python) -or !(Test-Path $settings)) {
         Install-Dependencies
     }
+    if ($Install) { Stop-Transcript | Out-Null }
     Write-Host '[4/5] Connecting to the private Tailscale network...' -ForegroundColor Cyan
     $address = Connect-Tailnet
     $url = "http://${address}:8000"
@@ -280,7 +295,7 @@ function Start-Rsv {
                 Set-Content -Path $marker -Value 'ready'
                 $ready = $true
             } else {
-                [Windows.Forms.MessageBox]::Show('Model preparation failed. Check the two model agreements, token permissions and network access. Use Configure models to retry after stopping the worker.') | Out-Null
+                [Windows.Forms.MessageBox]::Show('Model preparation failed. Check the Community-1 model agreement, token permissions and network access. Use Configure models to retry after stopping the worker.') | Out-Null
             }
         }
     }

@@ -9,6 +9,7 @@ import signal
 import sys
 import time
 import uuid
+import zipfile
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,8 +21,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from fastapi.responses import Response
 
-from pipeline.rsv_compiler import speakers, save_selection, saved_info
-from pipeline.voice import speak
+
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
@@ -55,8 +55,7 @@ class Job:
         self.id = uuid.uuid4().hex
         self.folder = ROOT / self.id
         self.folder.mkdir(parents=True)
-        self.output = self.folder / "export/output.rsv"
-        self.candidates = self.folder / "export/candidates.rsv"
+        self.packages = []
         self.decisions = {}
         self.review_lock = asyncio.Lock()
         self.review_done = asyncio.Event()
@@ -106,65 +105,100 @@ class Job:
         if pending:
             self.emit("log", level=level, message=pending)
 
+    async def execute(self, *command, training=False):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("API_TOKEN", None)
+        if training:
+            env.pop("HF_TOKEN", None)
+            env.pop("PYTHONPATH", None)
+        else:
+            env["PYTHONPATH"] = str(BASE)
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *command, cwd=self.folder,
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=os.name != "nt"))
+        try:
+            proc = await asyncio.shield(launch)
+            await asyncio.gather(self.read(proc.stdout, "stdout"),
+                                 self.read(proc.stderr, "stderr"))
+            if await proc.wait():
+                raise RuntimeError("Pipeline failed. See worker logs above.")
+        finally:
+            proc = await launch
+            if proc.returncode is None:
+                if os.name == "nt":
+                    killer = await asyncio.create_subprocess_exec(
+                        "taskkill", "/PID", str(proc.pid), "/T", "/F")
+                    await killer.wait()
+                else:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                await proc.communicate()
+
+    async def train_voice(self, speaker, decision):
+        trainer = BASE / ".trainer" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        program = os.getenv("RVC_PYTHON") or str(trainer)
+        archive = self.folder / "result.zip"
+        await self.execute(program, "-u", str(BASE / "pipeline/train_rvc.py"), speaker,
+                           str(archive), decision["name"], training=True)
+        digest = await asyncio.to_thread(checksum, archive)
+        LIBRARY.mkdir(parents=True, exist_ok=True)
+        voice_id = uuid.uuid4().hex
+        destination = LIBRARY / (voice_id + ".zip")
+        archive.replace(destination)
+        result = dict(speaker=speaker, name=decision["name"], voice_id=voice_id,
+                      sha256=digest, size_bytes=destination.stat().st_size)
+        self.packages.append(result)
+        self.emit("trained", **result)
+
     async def run(self, url):
         try:
             async with slot:
-                env = dict(os.environ, PYTHONPATH=str(BASE), PYTHONIOENCODING="utf-8")
-                env.pop("API_TOKEN", None)
-                launch = asyncio.create_task(asyncio.create_subprocess_exec(
-                    sys.executable, "-u", "-m", "pipeline", url, cwd=self.folder,
-                    env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    start_new_session=os.name != "nt"))
-                try:
-                    proc = await asyncio.shield(launch)
-                    await asyncio.gather(self.read(proc.stdout, "stdout"),
-                                         self.read(proc.stderr, "stderr"))
-                    if await proc.wait():
-                        raise RuntimeError("Pipeline failed. See worker logs above.")
-                finally:
-                    proc = await launch
-                    if proc.returncode is None:
-                        if os.name == "nt":
-                            killer = await asyncio.create_subprocess_exec(
-                                "taskkill", "/PID", str(proc.pid), "/T", "/F")
-                            await killer.wait()
-                        else:
-                            with suppress(ProcessLookupError):
-                                os.killpg(proc.pid, signal.SIGKILL)
-                        await proc.communicate()
-                await asyncio.to_thread(self.clean)
-            self.speakers = speakers(self.candidates)
+                await self.execute(sys.executable, "-u", "-m", "pipeline", url)
+                await asyncio.to_thread(self.clean, {"stems", "previews"})
+            self.speakers = sorted(p.stem for p in (self.folder / "previews").glob("*.pcm"))
             if not self.speakers:
-                raise ValueError("No voice profiles")
+                raise ValueError("No usable voice samples")
             self.status = "review"
             self.finished = time.time()
             self.emit("review", speakers=self.speakers)
             await self.review_done.wait()
             self.finished = None
             self.status = "running"
-            self.emit("progress", stage="Packaging verified voices", percent=98)
-            selected = {k: v["name"] for k, v in self.decisions.items() if v["verified"]}
+            selected = [(k, v) for k, v in self.decisions.items() if v["verified"]]
             if not selected:
-                self.candidates.unlink()
-                raise ValueError("All voices skipped. No profiles saved.")
-            await asyncio.to_thread(save_selection, self.candidates, self.output, selected)
-            self.candidates.unlink()
-            digest = await asyncio.to_thread(checksum, self.output)
-            self.speakers = list(selected)
+                raise ValueError("All voices skipped. No models trained.")
+            self.emit("progress", stage="Queued for RVC training", percent=35)
+            async with slot:
+                for i, (speaker, decision) in enumerate(selected):
+                    self.progress = 36 + i * 63 // len(selected)
+                    self.emit("progress", stage=f"Training {decision['name']} ({i+1}/{len(selected)})",
+                              percent=self.progress)
+                    try:
+                        await self.train_voice(speaker, decision)
+                    except Exception as exc:
+                        self.emit("log", level="error", message=f"{decision['name']} failed: {exc}")
+                    finally:
+                        for folder in (self.folder / "training", self.folder / "stems" / speaker):
+                            if folder.exists():
+                                await asyncio.to_thread(shutil.rmtree, folder)
+            if len(self.packages) != len(selected):
+                raise ValueError(f"Trained {len(self.packages)} of {len(selected)} voices. Check logs.")
             self.progress = 100
             self.status = "completed"
             self.emit("progress", stage="Ready", percent=100)
-            self.emit("done", status=self.status, rsv_filename=self.output.name,
-                      size_bytes=self.output.stat().st_size, sha256=digest, speakers=self.speakers)
+            self.emit("done", status=self.status, packages=self.packages)
         except Exception as exc:
             self.fail(str(exc))
         finally:
             self.finished = time.time()
+            await asyncio.to_thread(self.clean, set())
 
-    def clean(self):
+    def clean(self, keep):
         for path in self.folder.iterdir():
-            if path.name != "export":
+            if path.name not in keep:
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
+
 
 def checksum(path):
     with path.open("rb") as stream:
@@ -267,52 +301,13 @@ async def events(job=Depends(lookup), last_event_id: int = Header(0, ge=0)):
 @app.get("/jobs/{id}")
 async def snapshot(job=Depends(lookup)):
     return dict(status=job.status, progress=job.progress,
-                rsv_ready=job.status == "completed", error=job.error, speakers=job.speakers)
-
-
-@app.get("/jobs/{id}/rsv")
-async def download(job=Depends(lookup)):
-    if job.status != "completed":
-        raise HTTPException(409, "Export unavailable")
-    return FileResponse(job.output, filename="output.rsv", media_type="application/octet-stream")
+                packages=job.packages, error=job.error, speakers=job.speakers)
 
 
 @app.delete("/jobs/{id}")
 async def delete(job=Depends(lookup)):
     await remove(job)
     return {"status": "deleted"}
-
-
-class Utterance(BaseModel):
-    text: str = Field(min_length=1, max_length=2000)
-
-
-class Speech(Utterance):
-    speaker: str = Field(min_length=1, max_length=128)
-
-
-@app.post("/jobs/{id}/speak")
-async def synthesize(data: Speech, job=Depends(lookup)):
-    if job.status != "completed":
-        raise HTTPException(409, "Profiles unavailable")
-    if data.speaker not in job.speakers:
-        raise HTTPException(404, "Unknown speaker")
-    return await render(job.output, data.speaker, data, job)
-
-
-async def render(path, speaker, data, job=None):
-    if not data.text.strip() or any(len(word) > 180 for word in data.text.split()):
-        raise HTTPException(422, "Supply words of at most 180 characters")
-    async with slot:
-        if job and job.id not in jobs:
-            raise HTTPException(404, "Job expired")
-        try:
-            audio = await asyncio.to_thread(speak, path, speaker, data.text)
-        except (ValueError, RuntimeError, OSError) as exc:
-            raise HTTPException(500, "Speech generation failed. Check model access and profile.") from exc
-    return Response(audio, media_type="audio/wav", headers={
-        "Cache-Control": "no-store",
-        "Content-Disposition": 'attachment; filename="synthetic-speech.wav"'})
 
 
 class Decision(BaseModel):
@@ -325,8 +320,8 @@ async def preview(speaker: str, job=Depends(lookup)):
     async with job.review_lock:
         if job.status != "review" or speaker not in job.speakers or speaker in job.decisions:
             raise HTTPException(404, "Preview unavailable")
-        # The exact mono PCM16 reference supplied to the model, at most ten seconds.
-        data = (job.folder / "export" / (speaker + ".pcm")).read_bytes()
+        # First ten seconds of the cleaned training audio, mono PCM16.
+        data = (job.folder / "previews" / (speaker + ".pcm")).read_bytes()
         return Response(data, media_type="application/octet-stream",
                         headers={"Cache-Control": "no-store"})
 
@@ -345,14 +340,10 @@ async def review(speaker: str, decision: Decision, job=Depends(lookup)):
         if job.status != "review" or speaker not in job.speakers:
             raise HTTPException(404, "Voice unavailable")
         result = dict(speaker=speaker, verified=decision.verified, name=name)
-        if decision.verified:
-            voice_id = uuid.uuid4().hex
-            await asyncio.to_thread(save_selection, job.candidates, LIBRARY / (voice_id + ".rsv"),
-                                    {speaker: name})
-            result["voice_id"] = voice_id
-            result["sha256"] = await asyncio.to_thread(checksum, LIBRARY / (voice_id + ".rsv"))
+        if not decision.verified:
+            await asyncio.to_thread(shutil.rmtree, job.folder / "stems" / speaker)
         job.decisions[speaker] = result
-        (job.folder / "export" / (speaker + ".pcm")).unlink(missing_ok=True)
+        (job.folder / "previews" / (speaker + ".pcm")).unlink(missing_ok=True)
         job.finished = time.time()
         job.emit("reviewed", **result)
         if len(job.decisions) == len(job.speakers):
@@ -362,21 +353,18 @@ async def review(speaker: str, decision: Decision, job=Depends(lookup)):
 
 @app.get("/voices", dependencies=[Depends(authorize)])
 def library():
-    return [saved_info(path) for path in sorted(LIBRARY.glob("*.rsv"))]
+    result = []
+    for path in sorted(LIBRARY.glob("*.zip")):
+        with zipfile.ZipFile(path) as archive:
+            result.append(dict(voice_id=path.stem, **json.loads(archive.comment)))
+    return result
 
 
-def saved_voice(voice_id: str, auth=Depends(authorize)):
-    path = LIBRARY / (voice_id + ".rsv")
+@app.get("/voices/{voice_id}/rvc", dependencies=[Depends(authorize)])
+async def saved_download(voice_id: str):
+    path = LIBRARY / (voice_id + ".zip")
     if not re.fullmatch("[0-9a-f]{32}", voice_id) or not path.is_file():
-        raise HTTPException(404, "Unknown saved voice")
-    return path
-
-
-@app.get("/voices/{voice_id}/rsv")
-async def saved_download(path=Depends(saved_voice)):
-    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
-
-
-@app.post("/voices/{voice_id}/speak")
-async def saved_speech(data: Utterance, path=Depends(saved_voice)):
-    return await render(path, saved_info(path)["speaker"], data)
+        raise HTTPException(404, "Unknown RVC model")
+    with zipfile.ZipFile(path) as archive:
+        name = Path(archive.namelist()[0]).stem
+    return FileResponse(path, filename=name + ".zip", media_type="application/zip")

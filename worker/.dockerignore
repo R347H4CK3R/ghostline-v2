@@ -2,3 +2,5 @@
 !main.py
 !requirements.txt
 !pipeline/*.py
+!rvc-requirements.txt
+!prepare_rvc.py

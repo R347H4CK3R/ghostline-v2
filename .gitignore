@@ -35,3 +35,8 @@ local.properties
 *.keystore
 voices/
 /windows/*.exe
+.trainer/
+.applio/
+*.index
+*.zip
+*.pcm
