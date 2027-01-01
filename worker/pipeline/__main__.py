@@ -29,6 +29,9 @@ def main(url):
     audio = separate(device)
     stage(22, "Speaker identification")
     groups = group(audio, device)
+    max_tracks = max(1, int(os.getenv("MAX_TRACKS", "24")))
+    if len(groups) > max_tracks:
+        raise ValueError(f"Too many speaker tracks (limit {max_tracks}); use a shorter recording.")
     stage(30, "Preparing speaker samples")
     os.environ.update(TRIM_SILENCE="1", OUTPUT_CHANNELS="1", OUTPUT_SAMPLE_RATE="40000")
     stems = export(audio, groups)

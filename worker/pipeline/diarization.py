@@ -2,10 +2,10 @@
 import os
 from collections import Counter, defaultdict
 
-import cv2
 
 
 def active_faces():
+    import cv2
     detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     video = cv2.VideoCapture("video.mkv")
     step = max(1, round(video.get(cv2.CAP_PROP_FPS) / 4))
@@ -110,7 +110,8 @@ def group(audio, device):
     result = {}
     for i, (speaker, ranges) in enumerate(solo_turns(clusters).items(), 1):
         if not ranges:
-            raise ValueError(f"{speaker} has no speech without overlap")
+            print(f"{speaker} has no speech without overlap; omitting this speaker")
+            continue
         match = votes[speaker].most_common(1)
         label = f"voice_{i}" + (f"_face_{match[0][0]}" if match else "")
         print(speaker, "->", label, len(ranges), "segments")

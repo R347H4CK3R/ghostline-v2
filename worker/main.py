@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import hashlib
 import hmac
 import json
@@ -28,7 +29,14 @@ load_dotenv(BASE / ".env")
 ROOT = BASE / "jobs"
 LIBRARY = BASE / "voices"
 TTL = max(1, int(os.getenv("JOB_TTL_SECONDS", "86400")))
-TOKEN = os.getenv("API_TOKEN", "")
+TOKEN = os.getenv("API_TOKEN", "").strip()
+MAX_ACTIVE_JOBS = max(1, int(os.getenv("MAX_ACTIVE_JOBS", "4")))
+MAX_TRACKS = max(1, int(os.getenv("MAX_TRACKS", "24")))
+MAX_LOG_EVENTS = 5000
+MAX_LOG_LINE = 4096
+MAX_RETAINED_JOBS = 32
+MAX_PREVIEW_BYTES = 480000
+MAX_PACKAGE_BYTES = 1024 * 1024 * 1024
 
 
 def validate(url):
@@ -68,8 +76,20 @@ class Job:
         self.task = None
         self.training_stage = None
         self.epochs = 0
+        self.log_count = 0
+        self.log_truncated = False
 
     def emit(self, kind, **data):
+        if kind == "log":
+            if self.log_count >= MAX_LOG_EVENTS:
+                if self.log_truncated:
+                    return
+                self.log_truncated = True
+                data = {"level": "warning", "message": "Worker log truncated; progress and review events remain available."}
+            else:
+                self.log_count += 1
+                message = str(data.get("message", ""))
+                data["message"] = (message[:MAX_LOG_LINE - 1] + "…" if len(message) > MAX_LOG_LINE else message)
         data["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.events.append(f"id: {len(self.events)+1}\nevent: {kind}\ndata: {json.dumps(data)}\n\n")
         self.changed.set()
@@ -100,26 +120,46 @@ class Job:
         if completed and self.epochs:
             epoch = min(int(completed[1]), self.epochs)
             start, end, label = self.training_stage
-            self.progress = start + (end - start) * epoch // self.epochs
-            self.emit("progress", stage=f"{label} · epoch {epoch}/{self.epochs}",
-                      percent=self.progress)
+            percent = start + (end - start) * epoch // self.epochs
+            if percent > self.progress or epoch in (1, self.epochs):
+                self.progress = max(self.progress, percent)
+                self.emit("progress", stage=f"{label} · epoch {epoch}/{self.epochs}", percent=self.progress)
 
     async def read(self, pipe, level):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
+        clipped = False
+
+        def flush():
+            nonlocal pending, clipped
+            line = pending + ("…" if clipped else "")
+            was_clipped = clipped
+            pending, clipped = "", False
+            match = re.fullmatch(r"@progress (\d{1,2}) (.+)", line)
+            if level == "stdout" and not was_clipped and match:
+                self.progress = max(self.progress, int(match[1]))
+                self.emit("progress", stage=match[2], percent=self.progress)
+            elif line.strip():
+                if level == "stdout" and self.training_stage:
+                    self.training_progress(line)
+                self.emit("log", level=level, message=line)
+
+        def consume(text):
+            nonlocal pending, clipped
+            pieces = re.split(r"[\r\n]", text)
+            for i, piece in enumerate(pieces):
+                available = MAX_LOG_LINE - 1 - len(pending)
+                if available < len(piece):
+                    clipped = True
+                pending += piece[:max(0, available)]
+                if i < len(pieces) - 1:
+                    flush()
+
         while block := await pipe.read(8192):
-            lines = re.split(r"[\r\n]", pending + block.decode(errors="replace"))
-            pending = lines.pop()
-            for line in lines:
-                match = re.fullmatch(r"@progress (\d{1,2}) (.+)", line)
-                if level == "stdout" and match:
-                    self.progress = int(match[1])
-                    self.emit("progress", stage=match[2], percent=self.progress)
-                elif line.strip():
-                    if level == "stdout" and self.training_stage:
-                        self.training_progress(line)
-                    self.emit("log", level=level, message=line)
+            consume(decoder.decode(block))
+        consume(decoder.decode(b"", final=True))
         if pending:
-            self.emit("log", level=level, message=pending)
+            flush()
 
     async def execute(self, *command, training=False):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -157,6 +197,8 @@ class Job:
         archive = self.folder / "result.zip"
         await self.execute(program, "-u", str(BASE / "pipeline/train_rvc.py"), speaker,
                            str(archive), decision["name"], training=True)
+        # An incomplete or malformed result must never be published.
+        await asyncio.to_thread(package_info, archive)
         digest = await asyncio.to_thread(checksum, archive)
         LIBRARY.mkdir(parents=True, exist_ok=True)
         voice_id = uuid.uuid4().hex
@@ -175,6 +217,8 @@ class Job:
             self.speakers = sorted(p.stem for p in (self.folder / "previews").glob("*.pcm"))
             if not self.speakers:
                 raise ValueError("No usable voice samples")
+            if len(self.speakers) > MAX_TRACKS:
+                raise ValueError(f"Too many speaker tracks (limit {MAX_TRACKS}); use a shorter recording.")
             self.status = "review"
             self.finished = time.time()
             self.emit("review", speakers=self.speakers)
@@ -252,7 +296,10 @@ async def purge():
             try:
                 job = jobs.get(folder.name)
                 if job and job.finished and job.finished <= cutoff:
-                    await remove(job)
+                    # A review decision can refresh the expiry while purge waits for the lock.
+                    async with job.review_lock:
+                        if jobs.get(job.id) is job and job.finished and job.finished <= cutoff:
+                            await remove_locked(job)
                 elif not job and folder.stat().st_mtime <= cutoff:
                     await asyncio.to_thread(shutil.rmtree, folder)
             except OSError as exc:
@@ -262,6 +309,8 @@ async def purge():
 
 @asynccontextmanager
 async def lifespan(app):
+    if not TOKEN or len(TOKEN) > 1024 or not all("!" <= c <= "~" for c in TOKEN):
+        raise RuntimeError("API_TOKEN must be configured before starting Ghostline.")
     ROOT.mkdir(exist_ok=True)
     timer = asyncio.create_task(purge())
     try:
@@ -276,7 +325,9 @@ async def lifespan(app):
 
 
 def authorize(authorization: str = Header("")):
-    if TOKEN and not hmac.compare_digest(authorization.encode(), ("Bearer " + TOKEN).encode()):
+    if not TOKEN or len(TOKEN) > 1024 or not all("!" <= c <= "~" for c in TOKEN):
+        raise HTTPException(503, "Worker token is not configured")
+    if not hmac.compare_digest(authorization.encode(), ("Bearer " + TOKEN).encode()):
         raise HTTPException(401, "Invalid token", headers={"WWW-Authenticate": "Bearer"})
 
 
@@ -289,12 +340,15 @@ async def health():
 
 
 class Input(BaseModel):
-    url: str
+    url: str = Field(max_length=4096)
 
 
 @app.post("/jobs", dependencies=[Depends(authorize)])
 async def submit(data: Input):
     url = validate(data.url)
+    if (sum(j.status in {"running", "review"} for j in jobs.values()) >= MAX_ACTIVE_JOBS or
+            len(jobs) >= MAX_RETAINED_JOBS):
+        raise HTTPException(429, "Worker queue is full; finish or delete an existing job first.")
     job = Job()
     jobs[job.id] = job
     job.emit("progress", stage="Queued", percent=0)
@@ -339,7 +393,17 @@ async def preview(speaker: str, job=Depends(lookup)):
         if job.status != "review" or speaker not in job.speakers or speaker in job.decisions:
             raise HTTPException(404, "Preview unavailable")
         # First ten seconds of the cleaned training audio, mono PCM16.
-        data = (job.folder / "previews" / (speaker + ".pcm")).read_bytes()
+        path = job.folder / "previews" / (speaker + ".pcm")
+        try:
+            size = path.stat().st_size
+            if path.is_symlink() or not 2 <= size <= MAX_PREVIEW_BYTES or size % 2:
+                raise OSError("Invalid sample")
+            with path.open("rb") as stream:
+                data = stream.read(MAX_PREVIEW_BYTES + 1)
+            if len(data) != size:
+                raise OSError("Sample changed")
+        except OSError:
+            raise HTTPException(404, "Preview unavailable") from None
         return Response(data, media_type="application/octet-stream",
                         headers={"Cache-Control": "no-store"})
 
@@ -369,20 +433,61 @@ async def review(speaker: str, decision: Decision, job=Depends(lookup)):
         return result
 
 
+def package_info(path):
+    """Read local ZIP metadata without opening model weights or extracting anything."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_PACKAGE_BYTES:
+        raise ValueError("Not a regular RVC archive")
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        if len(members) != 2 or {Path(m.filename).suffix for m in members} != {".pth", ".index"}:
+            raise ValueError("Expected one checkpoint and one retrieval index")
+        if sum(m.file_size for m in members) > MAX_PACKAGE_BYTES:
+            raise ValueError("RVC package exceeds size limit")
+        stems = set()
+        for member in members:
+            name = member.filename
+            if (member.is_dir() or member.file_size <= 0 or member.flag_bits & 1 or
+                    "/" in name or "\\" in name or ":" in name or not name.isprintable() or
+                    len(name) > 128 or Path(name).name != name):
+                raise ValueError("Invalid RVC archive member")
+            stems.add(Path(name).stem)
+        if len(stems) != 1:
+            raise ValueError("Mismatched checkpoint and index")
+        meta = json.loads(archive.comment)
+        if (not isinstance(meta, dict) or not isinstance(meta.get("name"), str) or
+                not meta["name"].strip() or not meta["name"].isprintable() or len(meta["name"]) > 64):
+            raise ValueError("Invalid voice metadata")
+        info = {"name": meta["name"]}
+        epochs = meta.get("epochs")
+        if type(epochs) is int and 1 <= epochs <= 10000:
+            info["epochs"] = epochs
+        return stems.pop(), info
+
+
 @app.get("/voices", dependencies=[Depends(authorize)])
 def library():
     result = []
     for path in sorted(LIBRARY.glob("*.zip")):
-        with zipfile.ZipFile(path) as archive:
-            result.append(dict(voice_id=path.stem, **json.loads(archive.comment)))
+        if not re.fullmatch("[0-9a-f]{32}", path.stem):
+            continue
+        try:
+            _, info = package_info(path)
+        except (OSError, ValueError, zipfile.BadZipFile, UnicodeError):
+            # A damaged local package cannot hide other saved voices.
+            continue
+        result.append(dict(voice_id=path.stem, **info))
     return result
 
 
 @app.get("/voices/{voice_id}/rvc", dependencies=[Depends(authorize)])
 async def saved_download(voice_id: str):
-    path = LIBRARY / (voice_id + ".zip")
-    if not re.fullmatch("[0-9a-f]{32}", voice_id) or not path.is_file():
+    if not re.fullmatch("[0-9a-f]{32}", voice_id):
         raise HTTPException(404, "Unknown RVC model")
-    with zipfile.ZipFile(path) as archive:
-        name = Path(archive.namelist()[0]).stem
+    path = LIBRARY / (voice_id + ".zip")
+    if not path.is_file():
+        raise HTTPException(404, "Unknown RVC model")
+    try:
+        name, _ = await asyncio.to_thread(package_info, path)
+    except (OSError, ValueError, zipfile.BadZipFile, UnicodeError):
+        raise HTTPException(409, "Saved RVC package is unavailable or malformed") from None
     return FileResponse(path, filename=name + ".zip", media_type="application/zip")
