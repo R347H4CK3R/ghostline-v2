@@ -212,7 +212,10 @@ function Start-PrivateWorker($Address) {
         if ($process.HasExited) { throw 'Worker startup failed. Check port 8000 or run Repair setup.' }
         if (Test-WorkerHealth $url) {
             $listener = Get-NetTCPConnection -LocalAddress $Address -LocalPort 8000 -State Listen
-            Set-Content -Path $pidPath -Value $listener.OwningProcess
+            if (@($listener).Count -ne 1 -or [int]$listener.OwningProcess -ne $process.Id) {
+                throw 'Another server answered on port 8000. Worker identity could not be verified.'
+            }
+            Set-Content -Path $pidPath -Value $process.Id
             return
         }
     }

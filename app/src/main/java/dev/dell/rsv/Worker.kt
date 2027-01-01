@@ -16,17 +16,22 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.Proxy
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-private val http = OkHttpClient.Builder().followRedirects(false).build()
+private val http = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE).build()
 private val events = http.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
 
 class Worker(private val base: String, private val token: String) {
+    init {
+        require(ConnectionPolicy.validBase(base)) { "Use a direct private worker address." }
+        require(ConnectionPolicy.validToken(token)) { "Bearer token is required." }
+    }
     @Volatile var current: Call? = null
     private fun request(path: String) = Request.Builder().url("$base/jobs$path").apply {
-        if (token.isNotBlank()) header("Authorization", "Bearer $token")
+        header("Authorization", "Bearer $token")
     }
 
     private fun execute(builder: Request.Builder, client: OkHttpClient = http): Response {
@@ -48,25 +53,31 @@ class Worker(private val base: String, private val token: String) {
     fun start(url: String): String {
         val body = JSONObject().put("url", url).toString().toRequestBody("application/json".toMediaType())
         return execute(request("").post(body)).use {
-            JSONObject(it.body!!.string()).getString("job_id")
+            ConnectionPolicy.job(JSONObject(it.body!!.string()).getString("job_id"))
         }
     }
 
     fun preview(id: String, speaker: String): ByteArray =
-        execute(request("/$id/voices/$speaker/preview")).use { response ->
+        execute(request("/${ConnectionPolicy.job(id)}/voices/${ConnectionPolicy.speaker(speaker)}/preview")).use { response ->
             val body = response.body!!
-            check(body.contentLength() in 2L..480000L) { "Invalid voice sample" }
-            body.bytes()
+            check(body.contentLength() in 2L..480000L && body.contentLength() % 2 == 0L) { "Invalid voice sample" }
+            body.bytes().also { check(it.size.toLong() == body.contentLength()) { "Incomplete voice sample" } }
         }
 
     fun review(id: String, speaker: String, name: String, verified: Boolean) {
         val json = JSONObject().put("name", name).put("verified", verified)
         val body = json.toString().toRequestBody("application/json".toMediaType())
         val client = http.newBuilder().readTimeout(120, TimeUnit.SECONDS).build()
-        execute(request("/$id/voices/$speaker/review").post(body), client).close()
+        execute(request("/${ConnectionPolicy.job(id)}/voices/${ConnectionPolicy.speaker(speaker)}/review").post(body), client).close()
     }
 
-    fun delete(id: String) = execute(request("/$id").delete()).close()
+    fun delete(id: String) {
+        val call = http.newCall(request("/${ConnectionPolicy.job(id)}").delete().build())
+        current = call
+        call.execute().use { response ->
+            check(response.isSuccessful || response.code == 404) { "HTTP ${response.code} ${response.message}" }
+        }
+    }
 
     @Volatile private var lastLine = 0L
 
@@ -99,7 +110,7 @@ class Worker(private val base: String, private val token: String) {
         var backoff = 1000L
         while (currentCoroutineContext().isActive) {
             visible.first { it }
-            val builder = request("/$id/events").header("Accept", "text/event-stream")
+            val builder = request("/${ConnectionPolicy.job(id)}/events").header("Accept", "text/event-stream")
             if (last > 0) builder.header("Last-Event-ID", last.toString())
             val call = events.newCall(builder.build())
             lastLine = SystemClock.elapsedRealtime()
@@ -114,29 +125,42 @@ class Worker(private val base: String, private val token: String) {
                     var number = 0L
                     var type = ""
                     val data = mutableListOf<String>()
+                    var dataSize = 0
                     while (currentCoroutineContext().isActive && visible.value) {
-                        val line = source.readUtf8Line() ?: throw IOException("Stream closed")
+                        val line = try { source.readUtf8LineStrict(32768L) }
+                        catch (e: java.io.EOFException) {
+                            if (source.exhausted()) throw IOException("Stream closed", e)
+                            error("Invalid event stream line")
+                        }
                         lastLine = SystemClock.elapsedRealtime()
                         val value = line.substringAfter(':').trimStart()
                         when (line.substringBefore(':')) {
-                            "id" -> number = value.toLong()
+                            "id" -> number = value.toLongOrNull() ?: error("Invalid event ID")
                             "event" -> type = value
-                            "data" -> data.add(value)
+                            "data" -> {
+                                dataSize += value.length
+                                check(dataSize <= 65536) { "Event payload too large" }
+                                data.add(value)
+                            }
                         }
                         if (line.isEmpty() && data.isNotEmpty()) {
                             if (number > last) {
+                                check(number == last + 1 && type.isNotEmpty()) { "Missing or invalid event" }
                                 receive(type, JSONObject(data.joinToString("\n")))
                                 last = number
                                 backoff = 1000L
                                 if (type == "done" || type == "error") return
                             }
                             data.clear()
+                            dataSize = 0
+                            number = 0L
+                            type = ""
                         }
                     }
                 }
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
-                if (!visible.value || call.isCanceled()) continue
+                if (!visible.value) continue
                 status("Reconnecting to your PC… Check Tailscale if this persists.")
                 withTimeoutOrNull(backoff) { visible.first { !it } }
                 backoff = if (visible.value) minOf(backoff * 2, 30000L) else 1000L
@@ -147,14 +171,15 @@ class Worker(private val base: String, private val token: String) {
     }
 
     fun download(context: Context, voice: Voice, progress: (Int) -> Unit): String {
-        val hash = requireNotNull(voice.hash)
+        val hash = requireNotNull(voice.hash).also { require(it.matches(Regex("[a-f0-9]{64}"))) { "Invalid package checksum" } }
         val label = voice.name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_")
         val name = "RVC-$label-${System.currentTimeMillis()}.zip"
-        require(voice.savedId.matches(Regex("[a-f0-9]{32}")))
+        ConnectionPolicy.job(voice.savedId)
         val builder = request("").url("$base/voices/${voice.savedId}/rvc")
         execute(builder).use { response ->
             val body = response.body!!
             val length = body.contentLength()
+            check(length in 1L..1073741824L) { "Invalid package size (maximum 1 GiB)" }
             fun write(out: OutputStream) {
                 val digest = MessageDigest.getInstance("SHA-256")
                 val buffer = ByteArray(65536)
@@ -163,11 +188,13 @@ class Worker(private val base: String, private val token: String) {
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
+                    check(total + count <= length) { "Download exceeded expected length" }
                     out.write(buffer, 0, count)
                     digest.update(buffer, 0, count)
                     total += count
                     if (length > 0) progress((total * 100 / length).toInt())
                 }
+                check(total == length) { "Incomplete download" }
                 check(digest.digest().joinToString("") { "%02x".format(it) } == hash) {
                     "Download checksum mismatch"
                 }
@@ -187,7 +214,7 @@ class Worker(private val base: String, private val token: String) {
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                     check(resolver.update(uri, values, null, null) == 1)
                 } catch (e: Exception) {
-                    resolver.delete(uri, null, null)
+                    runCatching { resolver.delete(uri, null, null) }
                     throw e
                 }
             } else {
@@ -195,6 +222,7 @@ class Worker(private val base: String, private val token: String) {
                 val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 folder.mkdirs()
                 val file = File(folder, name)
+                check(file.createNewFile()) { "Download filename already exists" }
                 try {
                     file.outputStream().use { write(it) }
                 } catch (e: Exception) {

@@ -11,7 +11,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
 private val Context.store by preferencesDataStore("connection")
@@ -34,24 +33,10 @@ data class Screen(
     val reviewing: String? = null,
     val finished: Boolean = false, val saving: Int? = null, val notice: String? = null
 ) {
-    val validBase get() = base.trim().toHttpUrlOrNull()?.let {
-        it.username.isEmpty() && it.password.isEmpty() && it.encodedPath == "/" &&
-            it.query == null && it.fragment == null
-    } == true
-    val validVideo get() = url.trim().toHttpUrlOrNull()?.let {
-        val parts = it.pathSegments
-        val video = when (it.host) {
-            "youtu.be" -> parts.singleOrNull()
-            "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com" ->
-                when (parts.first()) {
-                    "watch" -> it.queryParameter("v")
-                    "shorts", "live", "embed" -> parts.getOrNull(1)
-                    else -> null
-                }
-            else -> null
-        }
-        video?.matches(Regex("[A-Za-z0-9_-]{11}")) == true
-    } == true
+    val validBase get() = ConnectionPolicy.validBase(base)
+    val validToken get() = ConnectionPolicy.validToken(token)
+    val validConnection get() = loaded && validBase && validToken
+    val validVideo get() = ConnectionPolicy.validVideo(url)
 }
 
 class JobModel(private val app: Application) : AndroidViewModel(app) {
@@ -65,9 +50,12 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            val prefs = app.store.data.first()
+            val prefs = try { app.store.data.first() } catch (e: java.io.IOException) {
+                state.update { it.copy(loaded = true, notice = "Could not load saved connection. Enter it again.") }
+                return@launch
+            }
             state.update { it.copy(loaded = true, base = prefs[baseKey].orEmpty(), token = prefs[tokenKey].orEmpty()) }
-            prefs[jobKey]?.takeIf { it.matches(Regex("[a-f0-9]{32}")) && state.value.validBase }
+            prefs[jobKey]?.takeIf { it.matches(Regex("[a-f0-9]{32}")) && state.value.validConnection }
                 ?.let { connect(it) }
         }
     }
@@ -75,7 +63,8 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
     fun connection(base: String, token: String) {
         state.update { it.copy(base = base, token = token) }
         viewModelScope.launch {
-            app.store.edit { it[baseKey] = base; it[tokenKey] = token }
+            try { app.store.edit { it[baseKey] = base; it[tokenKey] = token } }
+            catch (e: java.io.IOException) { notice("Could not save connection settings.") }
         }
     }
 
@@ -91,7 +80,7 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
     private var initial = 0
 
     private fun log(line: String, brief: String? = line) = state.update {
-        it.copy(lines = it.lines + line, summary = if (brief == null) it.summary else it.summary + brief)
+        it.copy(lines = (it.lines + line).takeLast(5000), summary = if (brief == null) it.summary else (it.summary + brief).takeLast(1000))
     }
 
     private fun milestone(type: String, message: String, data: JSONObject): String? {
@@ -134,7 +123,7 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
         val message = when (type) {
             "progress" -> {
                 val label = data.getString("stage")
-                val percent = data.getInt("percent")
+                val percent = data.getInt("percent").coerceIn(0, 100)
                 state.update { it.copy(stage = label, percent = percent) }
                 "$label · $percent%"
             }
@@ -172,7 +161,7 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
             }
             else -> "[${data.optString("level")}] ${data.getString("message")}"
         }
-        val time = clock.format(java.time.Instant.parse(data.getString("timestamp")))
+        val time = runCatching { clock.format(java.time.Instant.parse(data.getString("timestamp"))) }.getOrDefault("--:--:--")
         log("$time $message", milestone(type, message, data)?.let { "$time  $it" })
     }
 
@@ -181,6 +170,10 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
     fun visible(value: Boolean) {
         visible.value = value
         if (!value && ::worker.isInitialized) worker.pauseEvents()
+        if (!value && state.value.playing != null) {
+            sample?.cancel()
+            if (::reviewClient.isInitialized) reviewClient.current?.cancel()
+        }
     }
 
     fun start() = connect(null)
@@ -188,6 +181,10 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
     private fun connect(existing: String?) {
         val s = state.value
         if (s.stage.isNotEmpty()) return
+        if (!s.validConnection || (existing == null && !s.validVideo)) {
+            notice("Enter a private worker address, bearer token and valid video link.")
+            return
+        }
         worker = Worker(s.base.trim().trimEnd('/'), s.token.trim())
         reviewClient = Worker(s.base.trim().trimEnd('/'), s.token.trim())
         state.update { it.copy(stage = if (existing == null) "Connecting" else "Restoring job") }
@@ -288,18 +285,26 @@ class JobModel(private val app: Application) : AndroidViewModel(app) {
         val s = state.value
         if (s.stage == "Closing" || s.reviewing != null) return
         sample?.cancel()
-        reviewClient.current?.cancel()
+        if (::reviewClient.isInitialized) reviewClient.current?.cancel()
         state.update { it.copy(stage = "Closing") }
         viewModelScope.launch {
             task?.cancel()
             if (id.isNotEmpty()) worker.current?.cancel()
             task?.join()
-            val warning = if (id.isNotEmpty() && !s.finished && s.failure == null) {
+            val warning = if (id.isNotEmpty() && !s.finished) {
                 withContext(Dispatchers.IO) {
                     runCatching { worker.delete(id) }.exceptionOrNull()?.let { "Cleanup failed · ${it.message}" }
                 }
             } else null
-            app.store.edit { it.remove(jobKey) }
+            if (warning != null) {
+                state.update { it.copy(stage = s.stage, notice = "$warning · Reconnect and try again. Job was retained.") }
+                return@launch
+            }
+            try { app.store.edit { it.remove(jobKey) } }
+            catch (e: java.io.IOException) {
+                state.update { it.copy(stage = s.stage, notice = "Could not clear saved job. Try again.") }
+                return@launch
+            }
             id = ""
             state.value = Screen(true, s.base, s.token, s.url, notice = warning)
         }

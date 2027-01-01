@@ -30,4 +30,5 @@ dependencies {
     implementation(libs.lifecycle)
     implementation(libs.preferences)
     implementation(libs.okhttp)
+    testImplementation("junit:junit:4.13.2")
 }
