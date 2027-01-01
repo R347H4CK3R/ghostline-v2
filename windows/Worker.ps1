@@ -212,10 +212,19 @@ function Start-PrivateWorker($Address) {
         if ($process.HasExited) { throw 'Worker startup failed. Check port 8000 or run Repair setup.' }
         if (Test-WorkerHealth $url) {
             $listener = Get-NetTCPConnection -LocalAddress $Address -LocalPort 8000 -State Listen
-            if (@($listener).Count -ne 1 -or [int]$listener.OwningProcess -ne $process.Id) {
-                throw 'Another server answered on port 8000. Worker identity could not be verified.'
+            if (@($listener).Count -ne 1) {
+                throw 'Unexpected listeners on port 8000. Worker identity could not be verified.'
             }
-            Set-Content -Path $pidPath -Value $process.Id
+            $listenerId = [int]$listener.OwningProcess
+            if ($listenerId -ne $process.Id) {
+                # Windows virtualenv python.exe may be a redirector that launches base Python.
+                # Accept only its direct child, never an unrelated listener.
+                $child = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $listenerId" -ErrorAction Stop
+                if (!$child -or [int]$child.ParentProcessId -ne $process.Id -or $process.HasExited) {
+                    throw 'Another server answered on port 8000. Worker identity could not be verified.'
+                }
+            }
+            Set-Content -Path $pidPath -Value $listenerId
             return
         }
     }
