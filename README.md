@@ -26,7 +26,7 @@ Run **Ghostline-v2-Setup.exe** on Windows 10 or 11 x64. This unsigned online ins
 3. After the health check, enter the displayed **Worker base URL** and **Bearer token** in the Android app. Paste the generated token without the Bearer prefix. This is separate from Hugging Face access. The desktop shortcut starts the worker or shows its current connection details. Keep the worker console open. There is no background startup task.
 4. On Android paste a permitted YouTube video link and tap **Start**. Read the live logs, play each sample, edit its name, then select **Verify for training** or **Skip**. Training starts after all decisions. Wait for completion, then download the named RVC ZIP for each successful voice.
 
-Android remembers the job ID and connection settings. Switch apps while the Dell works; use Back or Cancel only when you intend to leave or cancel the current job. The log stream pauses when the app is hidden. Reopen with Tailscale connected to resume from the last event or replay the job after Android closes the process. Keep the Dell awake and the worker running because restarting it clears the live job. **Cancel** requests deletion of the active job. If the network is unavailable and cleanup cannot be confirmed, Ghostline retains the job ID so you can try again rather than silently abandon the worker job. **Job summary** shows passes completed and overall progress. **Full log** shows raw output. Copy Logs copies the selected view (most recent 350,000 characters). Logs are bounded to 5,000 raw worker events plus a truncation notice while progress and review events remain eligible. Android keeps the latest 5,000 displayed lines and 1,000 summary entries.
+Android remembers the job ID and connection settings. Switch apps, use Android Back during an active job, or tap **Run in background** to keep the Dell working. Use **Cancel job** only when you intend to stop the active job. The log stream pauses when the app is hidden. Reopen with Tailscale connected to resume from the last event or replay the job after Android closes the process. Keep the Dell awake and the worker running because restarting it clears the live job. **Cancel** requests deletion of the active job. If the network is unavailable and cleanup cannot be confirmed, Ghostline retains the job ID so you can try again rather than silently abandon the worker job. **Job summary** shows passes completed and overall progress. **Full log** shows raw output. Copy Logs copies the selected view (most recent 350,000 characters). Logs are bounded to 5,000 raw worker events plus a truncation notice while progress and review events remain eligible. Android keeps the latest 5,000 displayed lines and 1,000 summary entries.
 
 ## Model packages and privacy
 
@@ -58,6 +58,7 @@ From the repository root, with Python 3.12 and FFmpeg available:
 python -m pip install "fastapi>=0.115,<1" "uvicorn>=0.34,<1" "python-dotenv>=1,<2" httpx
 (cd worker && python -m unittest discover -s tests -v)
 python windows/test_bootstrap.py
+python app/src/test/python/test_branding.py
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
