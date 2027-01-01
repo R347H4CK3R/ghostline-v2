@@ -1,5 +1,7 @@
 """Static Android branding/resource checks; not a device or Compose UI test."""
+import hashlib
 import re
+import struct
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -36,11 +38,27 @@ class BrandingChecks(unittest.TestCase):
         self.assertEqual(adaptive.find("background").attrib[ANDROID + "drawable"], "@color/ghostline_icon_background")
         self.assertEqual(adaptive.find("foreground").attrib[ANDROID + "drawable"], "@drawable/icon_foreground")
         self.assertEqual(adaptive.find("monochrome").attrib[ANDROID + "drawable"], "@drawable/icon_monochrome")
-        foreground = ET.parse(RES / "drawable/icon_foreground.xml").getroot()
-        self.assertEqual((foreground.attrib[ANDROID + "viewportWidth"], foreground.attrib[ANDROID + "viewportHeight"]), ("108", "108"))
-        colors = {p.attrib.get(ANDROID + "fillColor", "") for p in foreground.iter("path")}
-        self.assertIn("#FFF4F2", colors)
-        self.assertIn("#FF334F", colors)
+        colors = ET.parse(RES / "values/colors.xml").findall("color")
+        self.assertEqual(next(c.text for c in colors if c.attrib["name"] == "ghostline_icon_background"), "#000000")
+        # Pin the exact approved resized cinematic art, not an unrelated source,
+        # scratch preview, or stale vector. PNG headers also verify density geometry.
+        for relative, size, sha256 in (
+            ("drawable-xxxhdpi/icon_foreground.png", 432,
+             "3cb1104d9f1139b20a69e5c3d80ec03a977dfda3d12968b36e9dea9d5360db68"),
+            ("drawable-nodpi/icon.png", 224,
+             "4275a7e3d5ce820b8bb30360ed0e4527aaf69653ee3fc9d468b4e00768526236"),
+        ):
+            with self.subTest(asset=relative):
+                data = (RES / relative).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(data[12:16], b"IHDR")
+                self.assertEqual(struct.unpack(">II", data[16:24]), (size, size))
+                self.assertEqual(hashlib.sha256(data).hexdigest(), sha256)
+                self.assertLess(len(data), 150_000)
+        self.assertFalse((RES / "drawable/icon.xml").exists())
+        self.assertFalse((RES / "drawable/icon_foreground.xml").exists())
+        monochrome = ET.parse(RES / "drawable/icon_monochrome.xml").getroot()
+        self.assertEqual(monochrome.tag, "vector")
 
     def test_dark_theme_contrast(self):
         theme = (ROOT / "java/dev/dell/rsv/GhostlineTheme.kt").read_text()
