@@ -15,12 +15,12 @@ internal object ConnectionPolicy {
     }
     fun validToken(value: String): Boolean =
         value.trim().let { it.isNotEmpty() && it.length <= 1024 && it.all { c -> c in '!'..'~' } }
-    fun validVideo(value: String): Boolean {
+    fun normalizedVideoId(value: String): String? {
         val url = value.trim()
-        if (url.length > 4096) return false
-        val raw = runCatching { java.net.URI(url) }.getOrNull() ?: return false
-        if (raw.port != -1 || raw.rawUserInfo != null || raw.rawAuthority?.contains('@') == true) return false
-        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (url.length > 4096) return null
+        val raw = runCatching { java.net.URI(url) }.getOrNull() ?: return null
+        if (raw.port != -1 || raw.rawUserInfo != null || raw.rawAuthority?.contains('@') == true) return null
+        val parsed = url.toHttpUrlOrNull() ?: return null
         val parts = parsed.pathSegments
         val id = when (parsed.host) {
             "youtu.be" -> parts.singleOrNull()
@@ -31,7 +31,19 @@ internal object ConnectionPolicy {
             }
             else -> null
         }
-        return id?.matches(videoId) == true
+        return id?.takeIf { it.matches(videoId) }
+    }
+    fun validVideo(value: String): Boolean = normalizedVideoId(value) != null
+    fun batchVideos(value: String): List<String>? {
+        if (value.length > BatchQueue.MAX * 4097) return null
+        val rows = value.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        if (rows.isEmpty() || rows.size > BatchQueue.MAX) return null
+        val normalized = rows.map { normalizedVideoId(it) ?: return null }
+        return normalized.takeIf { it.distinct().size == it.size }
+    }
+    fun canonicalVideo(id: String): String {
+        require(id.matches(videoId))
+        return "https://www.youtube.com/watch?v=$id"
     }
     fun job(value: String): String = value.also { require(it.matches(Regex("[a-f0-9]{32}"))) { "Invalid job or package ID" } }
     fun speaker(value: String): String = value.also { require(it.matches(Regex("voice_[0-9]+(?:_face_[0-9]+)?"))) { "Invalid speaker ID" } }

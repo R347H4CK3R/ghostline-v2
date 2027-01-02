@@ -77,7 +77,16 @@ class BrandingChecks(unittest.TestCase):
         manifest = ET.parse(ROOT / "AndroidManifest.xml").getroot()
         permissions = [p.attrib[ANDROID + "name"] for p in manifest.findall("uses-permission")]
         self.assertCountEqual(permissions, ["android.permission.INTERNET",
-                                            "android.permission.WRITE_EXTERNAL_STORAGE"])
+                                            "android.permission.WRITE_EXTERNAL_STORAGE",
+                                            "android.permission.POST_NOTIFICATIONS",
+                                            "android.permission.FOREGROUND_SERVICE",
+                                            "android.permission.FOREGROUND_SERVICE_DATA_SYNC"])
+        service = manifest.find("application/service")
+        self.assertIsNotNone(service)
+        self.assertEqual(service.attrib[ANDROID + "name"], ".BackgroundProgressService")
+        self.assertEqual(service.attrib[ANDROID + "exported"], "false")
+        self.assertEqual(service.attrib[ANDROID + "foregroundServiceType"], "dataSync")
+        self.assertEqual(service.attrib[ANDROID + "stopWithTask"], "true")
         self.assertEqual(manifest.find("application").attrib[ANDROID + "allowBackup"], "false")
 
 
