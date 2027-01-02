@@ -401,19 +401,72 @@ def wait_list(state, key, exact, label):
     check(state.exact_list(key) == exact, label)
 
 
+def reveal_b_review(label, expected_default=None, toward_top=True):
+    """Bounded navigation of only fictional B's review pane; never dump raw UI."""
+    wait_label("VIDEO 2/2 STATUS")
+    wait_label("Review voices")
+    # The queue and review share a LazyListState; queue item anchoring can
+    # leave newly inserted review rows above the viewport.
+    observed = {"heading": False, "voice": False, "default": False, "target": False}
+    steps = 0
+    for attempt in range(7):
+        root = ui()
+        check_context = (find(root, "VIDEO 2/2 STATUS") is not None
+                         and find(root, "Review voices") is not None)
+        if not check_context:
+            raise AssertionError("Fictional B review context changed during navigation")
+        heading = find(root, "Review speakers") is not None
+        voice = find(root, "Detected voice 1") is not None
+        fields = edit_nodes(root)
+        default = (len(fields) == 1 and expected_default is not None
+                   and any(expected_default in x for x in
+                           (fields[0].get("text", ""), fields[0].get("content-desc", ""))))
+        target = find(root, label) is not None
+        for key, value in (("heading", heading), ("voice", voice),
+                           ("default", default), ("target", target)):
+            observed[key] = observed[key] or value
+        if target and (expected_default is None or (voice and default)):
+            print("B review navigation:"
+                  f" steps={steps} heading={observed['heading']}"
+                  f" voice={observed['voice']} default={observed['default']}"
+                  f" target={observed['target']}", flush=True)
+            return
+        if attempt == 6:
+            break
+        # First 3 drags toward the likely direction, then up to 3 opposite.
+        earlier = toward_top if attempt < 3 else not toward_top
+        y1, y2 = (1200, 1900) if earlier else (1900, 1200)
+        adb("shell", "input", "swipe", "500", str(y1), "500", str(y2), "450")
+        steps += 1
+    print("B review navigation exhausted:"
+          f" steps={steps} heading={observed['heading']}"
+          f" voice={observed['voice']} default={observed['default']}"
+          f" target={observed['target']}", flush=True)
+    raise AssertionError("Fictional B exact review control not found after bounded navigation")
+
+
 def review(state, job, expected_default, approve):
     state.emit(job, "review", {"speakers": ["voice_1"]})
     wait_label("Review voices")
-    wait_label("Detected voice 1")
+    if job == JOB_B:
+        reveal_b_review("Detected voice 1", expected_default=expected_default)
+    else:
+        wait_label("Detected voice 1")
     set_review_label(expected_default)
+    if job == JOB_B:
+        reveal_b_review("Play sample", toward_top=False)
     tap_label("Play sample")
     wanted = [JOB_A] if job == JOB_A else [JOB_A, JOB_B]
     wait_list(state, "previews", wanted, "preview request bound to exact current fictional job")
     wait_label("Stop sample", seconds=10)
     wait_label("Play sample", seconds=18)
+    if job == JOB_B:
+        reveal_b_review("Skip this voice", toward_top=False)
     tap_label("Use this local voice" if approve else "Skip this voice")
     wait_list(state, "decisions", wanted, "explicit review request bound to exact current fictional job")
     state.emit(job, "reviewed", {"speaker": "voice_1", "verified": approve, "name": FAKE_LABEL if approve else ""})
+    if job == JOB_B:
+        reveal_b_review("Skipped")
     wait_label("Verified" if approve else "Skipped")
 
 
