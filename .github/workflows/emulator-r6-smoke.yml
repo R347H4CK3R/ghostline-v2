@@ -14,14 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 2
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact R6 application source
         shell: bash
         run: |
           set -euo pipefail
           BASE=ceb88a9aa22e374cb8aa6e9138ec57f9c26ac4e1
-          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git rev-parse HEAD^)" = 486eb17d652e9274ff49f85a24f732aeb7e8e62d
+          test "$(git rev-parse HEAD^^)" = 8ea2c60b6d0a1a1fa95f61524733bc9fcba4c148
+          test "$(git rev-parse HEAD^^^)" = "$BASE"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/emulator-r6-smoke.yml
+          test "$(git rev-parse HEAD:app/src/test/python/emulator_r6_smoke.py)" = d25d348eb976a6a4cf2b192d07686fbbf430e01d
+          test "$(sha256sum app/src/test/python/emulator_r6_smoke.py | cut -d ' ' -f1)" = 8c903f716505d709c27b53d96818ad49c25777f928a48ab175baceab0ad9aada
           actual="$(git diff --name-only "$BASE" HEAD | LC_ALL=C sort)"
           expected="$(printf '%s\n' '.github/workflows/emulator-r6-smoke.yml' 'app/src/test/python/emulator_r6_smoke.py' | LC_ALL=C sort)"
           test "$actual" = "$expected"
